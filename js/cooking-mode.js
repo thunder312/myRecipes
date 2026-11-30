@@ -194,8 +194,25 @@ export function openCookingMode(recipe, scaledIngredients) {
   // Prevent touch-scroll from propagating to the page behind the overlay on iOS.
   // The ingredient panel has its own overflow-y:auto and must be excluded.
   overlay.addEventListener('touchmove', e => {
-    if (!e.target.closest('.cook-mode__ingr-panel')) e.preventDefault();
+    if (e.target.closest('.cook-mode__ingr-panel')) return;
+    const txt = e.target.closest('.cook-mode__step-text');
+    if (txt && txt.scrollHeight > txt.clientHeight) return; // scrollbarer Langtext
+    e.preventDefault();
   }, { passive: false });
+
+  // Schrift schrittweise verkleinern, bis der Text ohne Scrollen passt (Minimum 16px;
+  // darunter bleibt der Text scrollbar).
+  function fitStepText() {
+    const el = overlay.querySelector('.cook-mode__step-text');
+    if (!el) return;
+    el.style.fontSize = '';
+    let size = parseFloat(getComputedStyle(el).fontSize);
+    while (el.scrollHeight > el.clientHeight + 1 && size > 16) {
+      size = Math.max(16, size - 1);
+      el.style.fontSize = size + 'px';
+    }
+  }
+  window.addEventListener('resize', fitStepText);
 
   function stepNumber(upTo) {
     let n = 0;
@@ -230,6 +247,7 @@ export function openCookingMode(recipe, scaledIngredients) {
         <div class="cook-mode__step-text">${esc(page.text)}</div>
       `;
       progressText.textContent = t('cookMode.stepOf', num, totalSteps);
+      fitStepText();
     }
 
     const isFirst = currentPage === 0;
@@ -267,6 +285,7 @@ export function openCookingMode(recipe, scaledIngredients) {
     releaseWakeLock();
     releaseLandscape(overlay);
     unlockBodyScroll();
+    window.removeEventListener('resize', fitStepText);
     document.removeEventListener('keydown', onKey);
     document.removeEventListener('visibilitychange', onVisibilityChange);
     overlay.remove();
