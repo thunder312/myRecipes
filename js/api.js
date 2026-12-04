@@ -65,7 +65,7 @@ export async function validateApiKey(apiKey) {
       'anthropic-dangerous-direct-browser-access': 'true'
     },
     body: JSON.stringify({
-      model: 'claude-sonnet-4-5-20250929',
+      model: 'claude-sonnet-5-5',
       max_tokens: 1,
       messages: [{ role: 'user', content: 'Hi' }]
     })
@@ -195,7 +195,7 @@ export async function analyzeRecipeText(text, { multiHint = false } = {}) {
         'anthropic-dangerous-direct-browser-access': 'true'
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-5-20250929',
+        model: 'claude-sonnet-5-5',
         max_tokens: 8192,
         messages: [{
           role: 'user',
@@ -267,7 +267,7 @@ Analyse the recipes in the images. Important notes:
         'anthropic-dangerous-direct-browser-access': 'true'
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-5-20250929',
+        model: 'claude-sonnet-5-5',
         max_tokens: 8192,
         messages: [{ role: 'user', content: contentParts }]
       })
@@ -657,7 +657,7 @@ export async function suggestRecipes(question, recipes) {
       'anthropic-dangerous-direct-browser-access': 'true'
     },
     body: JSON.stringify({
-      model: 'claude-sonnet-4-5-20250929',
+      model: 'claude-sonnet-5-5',
       max_tokens: 2048,
       messages: [{
         role: 'user',
