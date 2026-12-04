@@ -215,7 +215,7 @@ export async function analyzeRecipeText(text, { multiHint = false } = {}) {
   }
 
   const data = await response.json();
-  const content = data.content[0].text;
+  const content = extractText(data) || '';
   return parseRecipeResponse(content);
 }
 
@@ -284,13 +284,21 @@ Analyse the recipes in the images. Important notes:
   }
 
   const data = await response.json();
-  const content = data.content[0].text;
+  const content = extractText(data) || '';
   return parseRecipeResponse(content);
 }
 
 // Legacy single-image wrapper
 export async function analyzeRecipeImage(base64Data, mediaType, { multiHint = false } = {}) {
   return analyzeRecipeImages([{ base64: base64Data, mediaType }], { multiHint });
+}
+
+/**
+ * Liefert den Text des ersten text-Blocks der API-Antwort.
+ * Neuere Modelle können vorher andere Blöcke (z.B. thinking) liefern.
+ */
+function extractText(data) {
+  return (data?.content || []).find(b => b.type === 'text')?.text;
 }
 
 /**
@@ -399,7 +407,7 @@ Return ONLY the JSON, no markdown, no explanation.`;
   }
 
   const data = await response.json();
-  const text = data.content?.[0]?.text?.trim() || '{}';
+  const text = extractText(data)?.trim() || '{}';
   const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/);
   const cleaned = fenceMatch ? fenceMatch[1].trim() : text;
   try {
@@ -532,7 +540,7 @@ export async function splitRecipeTimes(recipe) {
   }
 
   const data = await response.json();
-  const text = data.content?.[0]?.text || '';
+  const text = extractText(data) || '';
   const match = text.match(/\{[\s\S]*\}/);
   if (!match) throw new Error(t('apiErrors.parseError'));
   return JSON.parse(match[0]);
@@ -571,7 +579,7 @@ export async function enhanceRecipe(recipe) {
   }
 
   const data = await response.json();
-  const text = data.content?.[0]?.text || '';
+  const text = extractText(data) || '';
   const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/);
   const cleaned = fenceMatch ? fenceMatch[1].trim() : text.trim();
   try {
@@ -603,7 +611,7 @@ export async function translateToEn(text) {
     });
     if (!response.ok) return text;
     const data = await response.json();
-    return data.content?.[0]?.text?.trim() || text;
+    return extractText(data)?.trim() || text;
   } catch {
     return text;
   }
@@ -674,7 +682,7 @@ export async function suggestRecipes(question, recipes) {
   }
 
   const data = await response.json();
-  const content = data.content[0].text;
+  const content = extractText(data) || '';
 
   try {
     return JSON.parse(content);
@@ -716,7 +724,7 @@ ${JSON.stringify(ingredients)}`,
     handleApiError(response, err);
   }
   const data = await response.json();
-  const text = data.content?.[0]?.text || '';
+  const text = extractText(data) || '';
   const match = text.match(/\[[\s\S]*\]/);
   if (!match) throw new Error(t('apiErrors.parseError'));
   const result = JSON.parse(match[0]);
@@ -768,7 +776,7 @@ ${JSON.stringify(names)}`,
     handleApiError(response, err);
   }
   const data = await response.json();
-  const text = data.content?.[0]?.text || '';
+  const text = extractText(data) || '';
   const match = text.match(/\[[\s\S]*\]/);
   if (!match) throw new Error(t('apiErrors.parseError'));
   const result = JSON.parse(match[0]);
