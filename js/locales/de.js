@@ -664,6 +664,7 @@ export const de = {
     timeout: 'Timeout: API hat nicht innerhalb von 3 Minuten geantwortet.',
     parseError: 'Konnte die KI-Antwort nicht verarbeiten.',
     truncated: 'Die KI-Antwort wurde abgeschnitten (zu viele Rezepte in einem Abschnitt).',
+    overloaded: 'Die KI-API ist gerade überlastet – bitte später erneut versuchen.',
     apiError: (status, msg) => `API-Fehler ${status}: ${msg}`,
     topUp: 'Guthaben aufladen',
   },

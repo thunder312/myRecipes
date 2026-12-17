@@ -664,6 +664,7 @@ export const en = {
     timeout: 'Timeout: API did not respond within 3 minutes.',
     parseError: 'Could not process the AI response.',
     truncated: 'The AI response was cut off (too many recipes in one section).',
+    overloaded: 'The AI API is currently overloaded – please try again later.',
     apiError: (status, msg) => `API error ${status}: ${msg}`,
     topUp: 'Top up',
   },

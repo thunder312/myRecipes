@@ -10,8 +10,10 @@ const MAX_DISPLAY_PX = 1200; // max width/height for stored recipe image
 const PDF_CHUNK_PAGES = 4;       // Seiten pro API-Aufruf
 const PDF_CHUNK_OVERLAP = 1;     // Überlappung, damit Rezepte über Seitengrenzen vollständig in einem Abschnitt liegen
 const PDF_MIN_PAGE_WORDS = 30;   // Seiten mit weniger Wörtern (Deckblatt, Kategorie-Trenner) werden übersprungen
-const PDF_CHUNK_RETRIES = 2;     // Wiederholungen je Abschnitt bei Fehlern
-const RATE_LIMIT_PAUSE_MS = 60_000;
+const PDF_CHUNK_RETRIES = 4;     // Wiederholungen je Abschnitt bei Fehlern
+const RATE_LIMIT_PAUSE_MS = 60_000;   // Standard-Pause bei Rate-Limit ohne retry-after-Header
+const OVERLOAD_PAUSE_MS = 20_000;     // Basis-Pause bei überlasteter API (wächst je Versuch)
+const DUPLICATE_INGREDIENT_SIMILARITY = 0.8; // Zutaten-Übereinstimmung (Jaccard) ab der ein Rezept als doppelt gilt; echte Dubletten ~1,0, verschiedene Rezepte bisher max. 0,62
 
 const SEARCH_RESULT_SKIP_PATHS = /\/(suche|search|kategorie|category|categories|tag|tags|login|register|account|profil|profile|user|newsletter|shop|forum|video|videos|autor|author)\b/i;
 
@@ -340,6 +342,7 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
   const streamed = [];
   const warnings = [];
   const seenTitles = new Set();
+  const seenIngredients = [];
   let filteredCount = 0;
   for (let c = 0; c < chunks.length; c++) {
     if (isCancelled?.()) break;
@@ -358,7 +361,14 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
       for (const r of part) {
         const key = normalizeTitle(r.title);
         if (key && seenTitles.has(key)) continue;
+        // Gleiche Zutaten unter anderem Titel: dasselbe Rezept (z.B. abgeschnittene Überlappungsseite)
+        const keys = ingredientKeys(r);
+        if (seenIngredients.some(k => ingredientSimilarity(k, keys) >= DUPLICATE_INGREDIENT_SIMILARITY)) {
+          console.log(`[PDF] ${label}: „${r.title}" ist inhaltlich ein Duplikat – ausgelassen`);
+          continue;
+        }
         if (key) seenTitles.add(key);
+        if (keys.size > 0) seenIngredients.push(keys);
         fresh.push(r);
       }
       const valid = applyFilter(tagResults(fresh, 'pdf', file.name));
@@ -370,7 +380,10 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
     } catch (err) {
       console.error(`[PDF] Abschnitt ${label} fehlgeschlagen:`, err);
       // Bei Abbruch-würdigen Fehlern (kein Key, kein Guthaben) nicht weitermachen
-      if (err.status === 401 || err.isHtml) throw err;
+      if (err.status === 401 || err.isHtml) {
+        err.message = `${err.message} – abgebrochen bei ${label}, ${streamed.length} Rezepte bereits gespeichert`;
+        throw err;
+      }
       warnings.push(label);
       onChunkError?.(label, err);
     }
@@ -412,7 +425,7 @@ function pageRangeLabel(chunk) {
   return first === last ? `Seite ${first}` : `Seiten ${first}–${last}`;
 }
 
-/** Analysiert einen Abschnitt; wiederholt bei Fehlern, wartet bei Rate-Limit. */
+/** Analysiert einen Abschnitt; wiederholt bei Fehlern, wartet bei Rate-Limit bzw. überlasteter API. */
 async function analyzeChunkWithRetry(text, label) {
   let lastErr;
   for (let attempt = 0; attempt <= PDF_CHUNK_RETRIES; attempt++) {
@@ -420,14 +433,32 @@ async function analyzeChunkWithRetry(text, label) {
       return await analyzeRecipeText(text, { multiHint: true });
     } catch (err) {
       lastErr = err;
-      if (err.status === 401) throw err;
+      // Ungültiger Key bzw. leeres Guthaben: Wiederholen hilft nicht
+      if (err.status === 401 || err.isHtml) throw err;
       if (attempt === PDF_CHUNK_RETRIES) break;
-      const rateLimited = err.isRateLimit === true || err.status === 429 || err.status === 529;
-      console.warn(`[PDF] ${label}: Versuch ${attempt + 1} fehlgeschlagen (${err.message}) – wiederhole`);
-      if (rateLimited) await new Promise(r => setTimeout(r, RATE_LIMIT_PAUSE_MS));
+      const transient = err.isRateLimit === true || err.status === 429 || err.status === 529;
+      let pause = 0;
+      if (transient) {
+        pause = err.retryAfterMs
+          ?? (err.status === 529 ? OVERLOAD_PAUSE_MS * (attempt + 1) : RATE_LIMIT_PAUSE_MS);
+      }
+      console.warn(`[PDF] ${label}: Versuch ${attempt + 1} fehlgeschlagen (${err.message}) – wiederhole${pause ? ` in ${Math.round(pause / 1000)}s` : ''}`);
+      if (pause) await new Promise(r => setTimeout(r, pause));
     }
   }
   throw lastErr;
+}
+
+function ingredientKeys(r) {
+  return new Set((r.ingredients || []).map(i => normalizeTitle(String(i))).filter(Boolean));
+}
+
+/** Anteil gemeinsamer Zutaten (Jaccard) zweier Rezepte. */
+function ingredientSimilarity(a, b) {
+  if (a.size === 0 || b.size === 0) return 0;
+  let shared = 0;
+  for (const k of a) if (b.has(k)) shared++;
+  return shared / (a.size + b.size - shared);
 }
 
 function normalizeTitle(title) {
@@ -445,7 +476,16 @@ function dedupeRecipes(recipes) {
   for (const r of recipes) {
     const key = normalizeTitle(r.title);
     if (!key) { order.push(r); continue; }
-    const existing = byTitle.get(key);
+    let existing = byTitle.get(key);
+    if (!existing) {
+      // gleiche Zutaten unter anderem Titel gelten ebenfalls als dasselbe Rezept
+      const keys = ingredientKeys(r);
+      existing = order.find(o => ingredientSimilarity(ingredientKeys(o), keys) >= DUPLICATE_INGREDIENT_SIMILARITY);
+      if (existing) {
+        if (recipeCompleteness(r) > recipeCompleteness(existing)) order[order.indexOf(existing)] = r;
+        continue;
+      }
+    }
     if (!existing) {
       byTitle.set(key, r);
       order.push(r);

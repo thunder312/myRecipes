@@ -24,19 +24,29 @@ function handleApiError(response, errBody) {
   const msg = errBody?.error?.message || response.statusText;
   console.error(`[API] HTTP ${status}:`, msg);
 
+  const retryAfterSec = parseInt(response.headers?.get?.('retry-after'), 10);
+  const withRetry = (err) => {
+    if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) err.retryAfterMs = retryAfterSec * 1000;
+    throw err;
+  };
+
   if (status === 401) {
     throw new ApiError(t('apiErrors.invalidKey'), status, false);
   }
   if (status === 429) {
     if (errBody?.error?.type === 'rate_limit_error') {
-      throw new ApiError(t('apiErrors.rateLimit'), status, true);
+      withRetry(new ApiError(t('apiErrors.rateLimit'), status, true));
     }
     throw new ApiError(
       `${t('apiErrors.noCredit')} (HTTP ${status}). <a href="${BILLING_URL}" target="_blank" rel="noopener">${t('apiErrors.topUp')}</a>`,
       status, true
     );
   }
-  if (status === 529 || (status === 400 && /credit|balance|billing/i.test(msg))) {
+  // 529 = API vorübergehend überlastet (kein Guthaben-Problem) – später erneut versuchen
+  if (status === 529 || errBody?.error?.type === 'overloaded_error') {
+    withRetry(new ApiError(t('apiErrors.overloaded'), status, true));
+  }
+  if (status === 400 && /credit|balance|billing/i.test(msg)) {
     throw new ApiError(
       `${t('apiErrors.noCredit')} (HTTP ${status}). <a href="${BILLING_URL}" target="_blank" rel="noopener">${t('apiErrors.topUp')}</a>`,
       status, true
@@ -51,6 +61,7 @@ export class ApiError extends Error {
     this.status = status;
     this.isHtml = message.includes('<a ');
     this.isRateLimit = isRateLimit;
+    this.retryAfterMs = null; // aus dem retry-after-Header, falls vorhanden
   }
 }
 
@@ -99,6 +110,7 @@ WICHTIG: Der Inhalt kann EIN oder MEHRERE Rezepte enthalten!
 - Wenn du den Inhalt NICHT lesen kannst oder KEIN Rezept erkennst, antworte mit einem leeren Array: []
 - Erfinde NIEMALS Platzhalter-Rezepte. Lieber ein leeres Array als ein Rezept mit erfundenem Titel.
 - Gib NUR Rezepte aus, zu denen sowohl Zutaten als auch Zubereitungsschritte im Inhalt stehen. Inhaltsverzeichnisse, Deckblätter, Vorworte, Kapitel-/Kategorie-Trennseiten (z.B. nur eine Überschrift wie „Suppen") und Rezept-Auflistungen ohne Zubereitung sind KEINE Rezepte. Ein Rezept, von dem nur ein Ausschnitt (z.B. nur Einleitung oder nur der Rest der Zubereitung) vorliegt, gibst du NICHT aus.
+- Ein Rezept braucht einen Titel, der im Inhalt als Überschrift steht. Steht zu einer Zutaten-/Zubereitungsseite KEINE Überschrift im Inhalt (weil sie auf der vorherigen Seite war), gibst du dafür KEIN Rezept aus. Leite einen Titel NIEMALS aus den Zutaten oder der Zubereitung ab.
 - Der Text kann Seitenmarker der Form „--- Seite N ---" enthalten; diese gehören nicht zum Rezept.
 
 Jedes Rezept-Objekt hat folgende Felder:
@@ -147,6 +159,7 @@ IMPORTANT: The content may contain ONE or MULTIPLE recipes!
 - If you CANNOT read the content or recognise NO recipe, respond with an empty array: []
 - NEVER invent placeholder recipes. An empty array is better than a recipe with a made-up title.
 - ONLY output recipes for which the content contains BOTH ingredients and preparation steps. Tables of contents, cover pages, forewords, chapter/category divider pages (e.g. just a heading like "Soups") and recipe listings without preparation are NOT recipes. Do NOT output a recipe of which only a fragment is present (e.g. only the introduction or only the tail of the method).
+- A recipe needs a title that appears in the content as a heading. If an ingredients/method page has NO heading in the content (because it was on the previous page), output NO recipe for it. NEVER derive a title from the ingredients or method.
 - The text may contain page markers like "--- Seite N ---"; they are not part of any recipe.
 
 Each recipe object has the following fields:
