@@ -15,7 +15,25 @@ module.exports = merge(common, {
     liveReload: true,
     hot: true,
     open: true,
-    static: ['./'],
+    // Statische Dateien aus dem Projektordner ausliefern, aber NICHT auf Änderungen von
+    // Datenbank, Backups, Bildern usw. mit Live-Reload reagieren: Jedes gespeicherte Rezept
+    // ändert data/recipes.db und würde sonst die Seite neu laden (und laufende Imports abbrechen).
+    static: {
+      directory: './',
+      watch: {
+        ignored: [
+          '**/node_modules/**',
+          '**/.git/**',
+          '**/data/**',
+          '**/DB-Backup/**',
+          '**/API-Keys/**',
+          '**/Bilder/**',
+          '**/_to_delete/**',
+          '**/doc/**',
+          '**/dist/**',
+        ],
+      },
+    },
     proxy: [
       {
         context: ['/api'],
