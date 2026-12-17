@@ -417,7 +417,11 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
   };
 
   let cancelled = false;
-  for (const c of order) {
+  // Fehlgeschlagene Abschnitte kommen einmal ans Ende der Warteschlange (zweiter Versuch), bevor sie als Fehler gelten
+  const queue = [...order];
+  const retried = new Set();
+  for (let qi = 0; qi < queue.length; qi++) {
+    const c = queue[qi];
     if (isCancelled?.()) { cancelled = true; break; }
     const chunk = chunks[c];
     const label = pageRangeLabel(chunk);
@@ -462,6 +466,12 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
       if (err.status === 401 || err.isHtml) {
         err.message = `${err.message}${err.detail ? ` [${err.detail}]` : ''} – abgebrochen bei ${label}, ${state.savedCount} Rezepte bereits gespeichert`;
         throw err;
+      }
+      if (!retried.has(c)) {
+        retried.add(c);
+        queue.push(c);
+        console.log(`[PDF] Abschnitt ${label}: zweiter Versuch am Ende`);
+        continue;
       }
       warnings.push(label);
       if (streaming) {

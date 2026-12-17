@@ -525,7 +525,15 @@ async function renderImportForm(container) {
     const isPdf = file.type === 'application/pdf' || file.name.endsWith('.pdf');
     const sourceNote = $('#sourceNoteFile', container).value.trim();
     lastImportMeta = { tab: 'file', keepOpen: $('#keepOpenFile', container).checked };
-    await doImport(() => isPdf ? processPDF(file, { multiHint }) : processImage(file, { multiHint }), sourceNote);
+    await doImport(() => isPdf
+      ? processPDF(file, {
+          multiHint,
+          onProgress: ({ index, total, label }) => {
+            const el = $('#loadingText', container);
+            if (el) el.textContent = `${t('import.loadingText')} ${label} (${index}/${total})`;
+          },
+        })
+      : processImage(file, { multiHint }), sourceNote);
   });
 
   // Camera button – triggers hidden file input with capture="environment"
@@ -639,6 +647,13 @@ async function renderImportForm(container) {
         }
       });
       const filteredCount = results._filtered || 0;
+
+      // Abschnitte, die auch nach dem zweiten Versuch fehlgeschlagen sind: nicht stillschweigend übergehen
+      if (results._warnings?.length) {
+        const msg = t('import.sectionsFailed', results._warnings.join(', '));
+        showToast(msg, 'warning', { duration: 12000 });
+        logNotification(msg, 'warning');
+      }
 
       if (results.length === 0) {
         const msg = filteredCount > 0
@@ -905,7 +920,11 @@ async function renderImportForm(container) {
           ...edited,
           recipeText: currentMultiData[idx].recipeText,
           sourceType: currentMultiData[idx].sourceType,
-          sourceRef: currentMultiData[idx].sourceRef
+          sourceRef: currentMultiData[idx].sourceRef,
+          // Titelbild(er) aus der Analyse (z.B. Foto aus dem PDF) nicht verlieren
+          _imageBlob: currentMultiData[idx]._imageBlob || null,
+          _imageMimeType: currentMultiData[idx]._imageMimeType || null,
+          _allImages: currentMultiData[idx]._allImages
         });
       }
     });

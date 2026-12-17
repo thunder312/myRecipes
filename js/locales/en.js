@@ -302,6 +302,7 @@ export const en = {
     resumeCheckbox: 'Resume (process only the rest)',
     resumeHint: 'Without the tick the import starts over and already saved recipes will be created again.',
     resumeRunning: 'resumed',
+    sectionsFailed: (sections) => `Section(s) could not be analysed: ${sections}. Some recipes may be missing – please check.`,
     preview: 'Preview & Edit',
     batchRunning: 'Batch import running…',
     multiRunning: 'Importing recipes…',

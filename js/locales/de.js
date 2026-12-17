@@ -302,6 +302,7 @@ export const de = {
     resumeCheckbox: 'Fortsetzen (nur den Rest verarbeiten)',
     resumeHint: 'Ohne Haken beginnt der Import von vorn, bereits gespeicherte Rezepte werden dann doppelt angelegt.',
     resumeRunning: 'fortgesetzt',
+    sectionsFailed: (sections) => `Abschnitt(e) konnten nicht analysiert werden: ${sections}. Dadurch fehlen möglicherweise Rezepte – bitte prüfen.`,
     preview: 'Vorschau & Bearbeitung',
     batchRunning: 'Massen-Import läuft…',
     multiRunning: 'Rezepte werden importiert…',
