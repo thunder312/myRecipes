@@ -368,7 +368,10 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
   // Kurze PDFs (bis zu einem Abschnitt): wie bisher in einem Aufruf
   if (pdf.numPages <= PDF_CHUNK_PAGES) {
     const results = await analyzeRecipeText(fullText, { multiHint });
-    return applyFilter(tagResults(results, 'pdf', file.name));
+    const filtered = applyFilter(tagResults(results, 'pdf', file.name));
+    const shortPages = pageTexts.map((text, idx) => ({ num: idx + 1, text }));
+    await attachPdfImages(pdfjsLib, pdf, filtered, shortPages);
+    return filtered;
   }
 
   // Lange PDFs: Seiten ohne nennenswerten Text überspringen, Rest in Abschnitten analysieren
@@ -444,6 +447,7 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
       const valid = applyFilter(tagResults(fresh, 'pdf', file.name));
       filteredCount += valid._filtered || 0;
       if (valid.length > 0) {
+        await attachPdfImages(pdfjsLib, pdf, valid, chunk);
         await onChunkRecipes(valid);
         streamed.push(...valid);
       }
@@ -483,8 +487,105 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
   }
   const deduped = dedupeRecipes(all);
   const filtered = applyFilter(tagResults(deduped, 'pdf', file.name));
+  await attachPdfImages(pdfjsLib, pdf, filtered, pages);
   filtered._warnings = warnings;
   return filtered;
+}
+
+// --- Titelbild aus dem PDF ---
+// Rezeptbücher betten ihre Fotos meist als Bild-Objekte auf der Seite ein, auf der das Rezept beginnt.
+// Wir nehmen dort das größte Foto (ohne Seitenhintergründe und kleine Deko-Bilder).
+const PDF_IMAGE_MIN_SIDE = 400;      // px: kleinere Bilder sind Icons/Deko
+const PDF_IMAGE_MIN_AREA = 250000;   // px²
+const PDF_IMAGE_FULLPAGE_TOLERANCE = 0.04; // Seitenverhältnis wie die Seite = Hintergrund/Cover, kein Foto
+
+function getPdfObject(store, id, timeoutMs = 5000) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), timeoutMs);
+    try { store.get(id, (obj) => { clearTimeout(timer); resolve(obj || null); }); }
+    catch { clearTimeout(timer); resolve(null); }
+  });
+}
+
+/**
+ * Liefert das größte Foto einer PDF-Seite als { width, height, bitmap | rgba } oder null.
+ * Reine Datenfunktion (ohne Canvas), damit sie auch außerhalb des Browsers testbar ist.
+ */
+export async function extractLargestPageImage(pdfjsLib, pdf, pageNum) {
+  const page = await pdf.getPage(pageNum);
+  const [x0, y0, x1, y1] = page.view;
+  const pageAspect = (x1 - x0) / (y1 - y0);
+  const ops = await page.getOperatorList();
+  let best = null;
+  for (let i = 0; i < ops.fnArray.length; i++) {
+    if (ops.fnArray[i] !== pdfjsLib.OPS.paintImageXObject) continue;
+    const id = ops.argsArray[i][0];
+    const obj = await getPdfObject(id.startsWith('g_') ? page.commonObjs : page.objs, id);
+    if (!obj || !obj.width || !obj.height) continue;
+    const { width, height } = obj;
+    if (Math.min(width, height) < PDF_IMAGE_MIN_SIDE || width * height < PDF_IMAGE_MIN_AREA) continue;
+    if (Math.abs(width / height - pageAspect) / pageAspect < PDF_IMAGE_FULLPAGE_TOLERANCE) continue;
+    if (best && best.width * best.height >= width * height) continue;
+    if (obj.bitmap) { best = { width, height, bitmap: obj.bitmap }; continue; }
+    if (!obj.data) continue;
+    // pdf.js: kind 2 = RGB (3 Byte/Pixel), kind 3 = RGBA; 1-Bit-Masken sind keine Fotos
+    let rgba;
+    if (obj.kind === 3) rgba = new Uint8ClampedArray(obj.data);
+    else if (obj.kind === 2) {
+      rgba = new Uint8ClampedArray(width * height * 4);
+      for (let p = 0, q = 0; p < width * height * 3; p += 3, q += 4) {
+        rgba[q] = obj.data[p]; rgba[q + 1] = obj.data[p + 1]; rgba[q + 2] = obj.data[p + 2]; rgba[q + 3] = 255;
+      }
+    } else continue;
+    best = { width, height, rgba };
+  }
+  return best;
+}
+
+/** Zeichnet ein extrahiertes Seitenbild auf ein Canvas (max. MAX_DISPLAY_PX) und gibt { base64, mimeType } zurück. */
+function pageImageToDisplayJpeg(img) {
+  const scale = Math.min(1, MAX_DISPLAY_PX / Math.max(img.width, img.height));
+  const w = Math.round(img.width * scale), h = Math.round(img.height * scale);
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h);
+  if (img.bitmap) {
+    ctx.drawImage(img.bitmap, 0, 0, w, h);
+  } else {
+    const full = document.createElement('canvas');
+    full.width = img.width; full.height = img.height;
+    full.getContext('2d').putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
+    ctx.drawImage(full, 0, 0, w, h);
+  }
+  return { base64: canvas.toDataURL('image/jpeg', 0.82).split(',')[1], mimeType: 'image/jpeg' };
+}
+
+/**
+ * Hängt jedem Rezept das Foto seiner Startseite an (r._imageBlob). Fehler sind nie fatal.
+ * pages: [{ num, text }] – Seiten, in denen die Rezepte gesucht werden.
+ * Die Startseite kommt aus r.startPage (KI), sonst aus dem Titel im Seitentext.
+ */
+async function attachPdfImages(pdfjsLib, pdf, recipes, pages) {
+  for (const r of recipes) {
+    const claimed = Number(r.startPage);
+    delete r.startPage;
+    try {
+      let page = Number.isInteger(claimed) ? pages.find(p => p.num === claimed) : null;
+      if (!page) {
+        const key = normalizeTitle(r.title);
+        if (key) page = pages.find(p => normalizeTitle(p.text).includes(key));
+      }
+      if (!page) continue;
+      const img = await extractLargestPageImage(pdfjsLib, pdf, page.num);
+      if (!img) continue;
+      const display = pageImageToDisplayJpeg(img);
+      r._imageBlob = display.base64;
+      r._imageMimeType = display.mimeType;
+    } catch (err) {
+      console.warn(`[PDF] Bild für „${r.title}" nicht extrahierbar:`, err);
+    }
+  }
 }
 
 function countWords(text) {

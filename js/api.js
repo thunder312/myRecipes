@@ -181,7 +181,8 @@ Jedes Rezept-Objekt hat folgende Felder:
   "servings": Portionen als Zahl oder null,
   "difficulty": "Eine von: leicht, mittel, schwer",
   "recipeText": "Die vollständigen Zubereitungsschritte als reiner Text. Suche EXPLIZIT nach Abschnitten mit Überschriften wie 'Zubereitung', 'Anleitung', 'Instructions' o.ä. – der gesamte Inhalt dieser Abschnitte gehört vollständig hierher. KEIN Markdown, KEIN HTML, KEIN Titel, KEINE Zutatenliste (die steht bereits in 'ingredients'). Schritte durch Zeilenumbrüche trennen, z.B. '1. Schritt\\n2. Schritt'",
-  "importNotes": "Inhalt aus Abschnitten 'Notizen', 'Tipps', 'Hinweise', 'Notes' o.ä. als reiner Text. null wenn kein solcher Abschnitt vorhanden"
+  "importNotes": "Inhalt aus Abschnitten 'Notizen', 'Tipps', 'Hinweise', 'Notes' o.ä. als reiner Text. null wenn kein solcher Abschnitt vorhanden",
+  "startPage": Nummer der Seite als Zahl (aus dem Marker „--- Seite N ---"), auf der die Überschrift/der Titel dieses Rezepts steht. null wenn der Text keine Seitenmarker enthält
 }
 
 Wichtige Regeln:
@@ -230,7 +231,8 @@ Each recipe object has the following fields:
   "servings": Servings as number or null,
   "difficulty": "One of: leicht, mittel, schwer",
   "recipeText": "The complete preparation steps as plain text. EXPLICITLY look for sections headed 'Preparation', 'Instructions', 'Method', 'Directions' etc. – the entire content of those sections belongs here. NO Markdown, NO HTML, NO title, NO ingredient list (that is already in 'ingredients'). Separate steps with line breaks, e.g. '1. Step one\\n2. Step two'",
-  "importNotes": "Content from sections 'Notes', 'Tips', 'Hints' etc. as plain text. null if no such section exists"
+  "importNotes": "Content from sections 'Notes', 'Tips', 'Hints' etc. as plain text. null if no such section exists",
+  "startPage": Page number as a number (from the marker "--- Seite N ---") on which this recipe's heading/title appears. null if the text contains no page markers
 }
 
 Important rules:
