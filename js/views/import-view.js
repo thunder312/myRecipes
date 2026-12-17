@@ -1,7 +1,7 @@
 import { getSetting, addRecipe, getAllRecipes, updateRecipe, deleteRecipe, getAllCookbooks, addRecipeImageEntry } from '../db.js';
 import { processURL, processPDF, processImage, processImages, processText, extractSearchResults } from '../import.js';
 import { parseVoiceIntent, ApiError } from '../api.js';
-import { $, showToast, categoryChipClass } from '../utils/helpers.js';
+import { $, showToast, categoryChipClass, logNotification } from '../utils/helpers.js';
 import { setImportRunning, getAuthToken, keepSessionAliveWhile } from '../utils/auth.js';
 import { summarizeApiLog, formatApiLog, getLastApiError, describeApiEntry } from '../api-log.js';
 import { ensureAuthenticated } from '../utils/auth-ui.js';
@@ -1085,6 +1085,13 @@ async function renderImportForm(container) {
 
     batchJob.status = batchJob.cancelled ? 'cancelled' : 'completed';
     setImportRunning(false);
+    {
+      const r = batchJob.results;
+      const api = summarizeApiLog(batchJob.startedAt || 0);
+      const apiErrors = Object.entries(api.errors).map(([k, v]) => `${k} ×${v}`).join(', ');
+      const text = `Massen-Import ${batchJob.cancelled ? 'abgebrochen' : 'beendet'}: ${r.success.length} Rezepte gespeichert, ${r.failed.length} fehlgeschlagen, ${r.skipped.length} übersprungen. API: ${api.calls} Aufrufe${apiErrors ? `, Fehler: ${apiErrors}` : ''}.`;
+      logNotification(text, r.failed.length > 0 || api.failed > 0 ? 'warning' : 'success');
+    }
 
     try {
       const allRecipes = await getAllRecipes();
@@ -1200,6 +1207,7 @@ async function processBatchFiles(files, delay) {
           },
           onChunkError: (label, err) => {
             appendLiveLog('failed', `${filePath}: ${label} fehlgeschlagen – ${err.detail || err.message}`);
+            logNotification(`Import ${file.name}: ${label} fehlgeschlagen – ${err.detail || err.message}`, 'error');
           },
           onChunkRetry: ({ label, err, attempt, pauseMs }) => {
             const wait = pauseMs ? `, Pause ${Math.round(pauseMs / 1000)}s` : '';
@@ -1252,6 +1260,7 @@ async function processBatchFiles(files, delay) {
       const reason = apiDetail && !reasonBase.includes(apiDetail) ? `${reasonBase} [${apiDetail}]` : reasonBase;
       console.error(`[Batch] ${i + 1}/${total} Fehler (HTTP ${err.status ?? '–'}):`, filePath, reason);
       batchJob.results.failed.push({ file: filePath, fileObj: file, reason });
+      logNotification(`Import ${filePath} fehlgeschlagen: ${reason}`, 'error');
       appendLiveLog('failed', `${i + 1}/${total}: ${filePath} – ${reason}`);
 
       if (isRateLimit) {

@@ -39,7 +39,7 @@ export function todayISO() {
 }
 
 const TOAST_LOG_KEY = 'myRecipes_toastLog';
-const TOAST_LOG_MAX = 10;
+const TOAST_LOG_MAX = 30;
 
 export function showToast(message, type = 'info', { html = false, duration = 3000 } = {}) {
   const toast = createElement('div', { className: `toast toast--${type}` });
@@ -67,6 +67,15 @@ function addToToastLog(message, type) {
     while (log.length > TOAST_LOG_MAX) log.shift();
     localStorage.setItem(TOAST_LOG_KEY, JSON.stringify(log));
   } catch { /* localStorage unavailable */ }
+}
+
+/**
+ * Schreibt einen Eintrag nur ins Benachrichtigungs-Log (Einstellungen), ohne Toast.
+ * Für wichtige Ereignisse wie Import-Abbrüche und -Zusammenfassungen, die nach dem Lauf noch
+ * nachvollziehbar sein sollen. type: 'info' | 'success' | 'warning' | 'error'.
+ */
+export function logNotification(message, type = 'info') {
+  addToToastLog(String(message).slice(0, 400), type);
 }
 
 export function getToastLog() {
