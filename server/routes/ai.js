@@ -12,10 +12,21 @@ router.get('/chefkoch', async (req, res) => {
   try {
     const query = q.trim().replace(/\s+/g, '+');
     const searchUrl = `https://www.chefkoch.de/rs/s0/${query}/Rezepte.html`;
-    const searchHtml = await fetch(searchUrl, {
+    const searchResp = await fetch(searchUrl, {
       headers: { 'User-Agent': CHEFKOCH_UA, 'Accept-Language': 'de-DE,de;q=0.9' },
       signal: AbortSignal.timeout(10000),
-    }).then(r => r.text());
+    });
+    if (!searchResp.ok) {
+      // Chefkoch sperrt Rechenzentrums-IPs gelegentlich (HTTP 403): nicht als "keine Treffer" ausgeben
+      const blocked = searchResp.status === 403 || searchResp.status === 429;
+      console.warn(`[chefkoch] Suche fehlgeschlagen: HTTP ${searchResp.status}`);
+      return res.status(502).json({
+        error: blocked
+          ? `Chefkoch hat die Anfrage vom Server abgelehnt (HTTP ${searchResp.status}). Die Bildsuche ist derzeit nicht verfügbar.`
+          : `Chefkoch antwortet mit HTTP ${searchResp.status}`,
+      });
+    }
+    const searchHtml = await searchResp.text();
 
     // Recipe ID → title from search result links
     const recipeTitles = {};
