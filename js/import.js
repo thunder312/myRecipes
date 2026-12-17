@@ -13,6 +13,7 @@ const PDF_MIN_PAGE_WORDS = 30;   // Seiten mit weniger Wörtern (Deckblatt, Kate
 const PDF_CHUNK_RETRIES = 4;     // Wiederholungen je Abschnitt bei Fehlern
 const RATE_LIMIT_PAUSE_MS = 60_000;   // Standard-Pause bei Rate-Limit ohne retry-after-Header
 const OVERLOAD_PAUSE_MS = 20_000;     // Basis-Pause bei überlasteter API (wächst je Versuch)
+const DUPLICATE_MIN_INGREDIENTS = 5; // darunter (z.B. 3-Zutaten-Gerichte) ist Zutaten-Gleichheit kein verlässliches Duplikat-Merkmal: nur Titel zählt
 const DUPLICATE_INGREDIENT_SIMILARITY = 0.8; // Zutaten-Übereinstimmung (Jaccard) ab der ein Rezept als doppelt gilt; echte Dubletten ~1,0, verschiedene Rezepte bisher max. 0,62
 
 const SEARCH_RESULT_SKIP_PATHS = /\/(suche|search|kategorie|category|categories|tag|tags|login|register|account|profil|profile|user|newsletter|shop|forum|video|videos|autor|author)\b/i;
@@ -386,6 +387,7 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
   const all = [];
   const streamed = [];
   const warnings = [];
+  const skippedDuplicates = [];
   let filteredCount = 0;
 
   // Fortsetzen: Stand des letzten Laufs übernehmen, sofern er zu dieser Abschnittsaufteilung passt
@@ -440,8 +442,9 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
         if (key && seenTitles.has(key)) continue;
         // Gleiche Zutaten unter anderem Titel: dasselbe Rezept (z.B. abgeschnittene Überlappungsseite)
         const keys = ingredientKeys(r);
-        if (seenIngredients.some(k => ingredientSimilarity(k, keys) >= DUPLICATE_INGREDIENT_SIMILARITY)) {
+        if (seenIngredients.some(k => isContentDuplicate(k, keys))) {
           console.log(`[PDF] ${label}: „${r.title}" ist inhaltlich ein Duplikat – ausgelassen`);
+          skippedDuplicates.push(r.title);
           continue;
         }
         if (key) seenTitles.add(key);
@@ -491,6 +494,7 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
     if (!cancelled && state.failed.length === 0 && state.nextChunk >= chunks.length) clearImportCheckpoint(file);
     streamed._filtered = filteredCount;
     streamed._warnings = warnings;
+    streamed._skippedDuplicates = skippedDuplicates;
     streamed._streamed = true;
     streamed._resumed = resumed;
     return streamed;
@@ -649,6 +653,12 @@ function ingredientKeys(r) {
 }
 
 /** Anteil gemeinsamer Zutaten (Jaccard) zweier Rezepte. */
+/** Gleiches Rezept unter anderem Titel? Nur bei ausreichend langen Zutatenlisten und sehr hoher Übereinstimmung. */
+function isContentDuplicate(a, b) {
+  return a.size >= DUPLICATE_MIN_INGREDIENTS && b.size >= DUPLICATE_MIN_INGREDIENTS
+    && ingredientSimilarity(a, b) >= DUPLICATE_INGREDIENT_SIMILARITY;
+}
+
 function ingredientSimilarity(a, b) {
   if (a.size === 0 || b.size === 0) return 0;
   let shared = 0;
@@ -675,7 +685,7 @@ function dedupeRecipes(recipes) {
     if (!existing) {
       // gleiche Zutaten unter anderem Titel gelten ebenfalls als dasselbe Rezept
       const keys = ingredientKeys(r);
-      existing = order.find(o => ingredientSimilarity(ingredientKeys(o), keys) >= DUPLICATE_INGREDIENT_SIMILARITY);
+      existing = order.find(o => isContentDuplicate(ingredientKeys(o), keys));
       if (existing) {
         if (recipeCompleteness(r) > recipeCompleteness(existing)) order[order.indexOf(existing)] = r;
         continue;

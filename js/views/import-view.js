@@ -1286,6 +1286,12 @@ async function processBatchFiles(files, delay) {
         appendLiveLog('skipped', `${i + 1}/${total}: ${filePath} – ${w} fehlgeschlagen`);
       }
 
+      // Als inhaltliche Duplikate ausgelassene Rezepte nicht stillschweigend verschwinden lassen
+      for (const title of analysisResults._skippedDuplicates || []) {
+        batchJob.results.skipped.push({ file: `${filePath} („${title}")`, reason: 'Als Duplikat ausgelassen' });
+        appendLiveLog('skipped', `${i + 1}/${total}: ${filePath} – „${title}" als Duplikat ausgelassen`);
+      }
+
       if (analysisResults.length === 0) {
         const filtered = analysisResults._filtered || 0;
         const skipReason = filtered > 0 ? `${filtered} ungültige Einträge gefiltert` : 'Kein Rezept erkannt';
