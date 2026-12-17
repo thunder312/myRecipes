@@ -1,5 +1,5 @@
 import { getSetting, addRecipe, getAllRecipes, updateRecipe, deleteRecipe, getAllCookbooks, addRecipeImageEntry } from '../db.js';
-import { processURL, processPDF, processImage, processImages, processText, extractSearchResults } from '../import.js';
+import { processURL, processPDF, processImage, processImages, processText, extractSearchResults, getImportCheckpoint } from '../import.js';
 import { parseVoiceIntent, ApiError } from '../api.js';
 import { $, showToast, categoryChipClass, logNotification } from '../utils/helpers.js';
 import { setImportRunning, getAuthToken, keepSessionAliveWhile } from '../utils/auth.js';
@@ -232,6 +232,7 @@ async function renderImportForm(container) {
         </div>
         <div class="batch__file-info hidden" id="batchFileInfo">
           <span id="batchFileCount"></span>
+          <div class="batch__resume hidden" id="batchResumeBox"></div>
         </div>
         <div class="batch__options">
           <div class="form-group">
@@ -1028,6 +1029,32 @@ async function renderImportForm(container) {
     } else {
       $('#batchFileCount', container).textContent = t('import.noFilesInFolder');
     }
+    renderResumeBox();
+  }
+
+  // Abgebrochene PDF-Läufe erkennen und Fortsetzen anbieten (Standard: fortsetzen)
+  function renderResumeBox() {
+    const box = $('#batchResumeBox', container);
+    if (!box) return;
+    const items = getFilteredBatchFiles()
+      .filter(isPdfFile)
+      .map(f => ({ file: f, cp: getImportCheckpoint(f) }))
+      .filter(x => x.cp && (x.cp.nextChunk > 0 || (x.cp.failed || []).length > 0));
+    if (items.length === 0) {
+      box.classList.add('hidden');
+      box.innerHTML = '';
+      return;
+    }
+    const lines = items.map(({ file, cp }) => {
+      const done = Math.max(0, cp.nextChunk - (cp.failed || []).length);
+      return `<li>${escImport(file.name)}: ${t('import.resumeInfo', done, cp.totalChunks, cp.savedCount || 0, (cp.failed || []).length)}</li>`;
+    }).join('');
+    box.innerHTML = `
+      <p>${t('import.resumeTitle')}</p>
+      <ul>${lines}</ul>
+      <label class="checkbox-label"><input type="checkbox" id="batchResume" checked /> ${t('import.resumeCheckbox')}</label>
+      <p class="settings__hint">${t('import.resumeHint')}</p>`;
+    box.classList.remove('hidden');
   }
 
   $('#batchFolder', container).addEventListener('change', () => onBatchSelectionChange('#batchFolder', '#batchFiles'));
@@ -1058,6 +1085,7 @@ async function renderImportForm(container) {
       return;
     }
 
+    const resume = $('#batchResume', container)?.checked === true;
     const delay = Math.max(0, parseInt($('#batchDelay', container).value) || 2) * 1000;
     files.sort((a, b) => (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name));
 
@@ -1068,6 +1096,7 @@ async function renderImportForm(container) {
       results: { success: [], failed: [], skipped: [] },
       cancelled: false,
       startedAt: Date.now(),
+      resume,
       status: 'running',
       importedIds: [],
       duplicates: [],
@@ -1196,9 +1225,10 @@ async function processBatchFiles(files, delay) {
 
       if (isPdfFile(file)) {
         analysisResults = await processPDF(file, {
+          resume: batchJob.resume === true,
           isCancelled: () => batchJob.cancelled,
-          onProgress: ({ index, total: chunkTotal, label, found }) => {
-            batchJob.currentFileName = `${filePath} – ${label} (${index}/${chunkTotal}), ${found} Rezepte`;
+          onProgress: ({ index, total: chunkTotal, label, found, resumed }) => {
+            batchJob.currentFileName = `${filePath} – ${label} (${index}/${chunkTotal}), ${found} Rezepte${resumed ? ' · ' + t('import.resumeRunning') : ''}`;
             updateBatchProgressDOM();
             appendLiveLog('pending', `${filePath}: ${label} (${index}/${chunkTotal})`);
           },

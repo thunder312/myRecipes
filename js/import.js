@@ -272,6 +272,45 @@ function formatLdJsonAsText(ld) {
   return lines.join('\n');
 }
 
+// --- Fortsetzen nach Abbruch (Checkpoints) ---
+// Pro PDF (Name + Größe) wird nach jedem Abschnitt festgehalten, welche Abschnitte fertig sind
+// und welche Titel/Zutaten schon gespeichert wurden (für die Duplikaterkennung an Überlappungsseiten).
+// Nach einem Abbruch (Neuladen, Fehler, Abbrechen) kann dieselbe Datei ab dem Rest fortgesetzt werden.
+const RESUME_KEY = 'myRecipes_importResume';
+const RESUME_MAX_ENTRIES = 20;
+
+function resumeKey(file) { return `${file.name}|${file.size}`; }
+
+function loadResumeStore() {
+  try { return JSON.parse(localStorage.getItem(RESUME_KEY) || '{}'); }
+  catch { return {}; }
+}
+
+function saveResumeStore(store) {
+  try {
+    const entries = Object.entries(store).sort((a, b) => (b[1].updated || 0) - (a[1].updated || 0)).slice(0, RESUME_MAX_ENTRIES);
+    localStorage.setItem(RESUME_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch { /* localStorage nicht verfügbar oder voll – Fortsetzen ist optional */ }
+}
+
+/** Gespeicherter Stand eines abgebrochenen Laufs für diese Datei oder null. */
+export function getImportCheckpoint(file) {
+  const cp = loadResumeStore()[resumeKey(file)];
+  return cp && cp.version === 1 ? cp : null;
+}
+
+export function clearImportCheckpoint(file) {
+  const store = loadResumeStore();
+  delete store[resumeKey(file)];
+  saveResumeStore(store);
+}
+
+function writeImportCheckpoint(file, state) {
+  const store = loadResumeStore();
+  store[resumeKey(file)] = { ...state, version: 1, updated: Date.now() };
+  saveResumeStore(store);
+}
+
 /**
  * Analysiert eine PDF-Datei.
  * Optionale Callbacks für lange Text-PDFs (abschnittsweise Analyse):
@@ -282,8 +321,10 @@ function formatLdJsonAsText(ld) {
  *   onChunkError(label, err)                     – wenn ein Abschnitt endgültig fehlschlägt
  *   onChunkRetry({ label, err, attempt, pauseMs }) – vor einer Wiederholung (inkl. Wartezeit)
  *   isCancelled()                                – wird zwischen den Abschnitten geprüft
+ *   resume                                       – true: an einem gespeicherten Checkpoint dieser Datei
+ *                                                  fortsetzen (nur offene Abschnitte); false: Checkpoint verwerfen
  */
-export async function processPDF(file, { multiHint = false, onProgress, onChunkRecipes, onChunkError, onChunkRetry, isCancelled } = {}) {
+export async function processPDF(file, { multiHint = false, onProgress, onChunkRecipes, onChunkError, onChunkRetry, isCancelled, resume = false } = {}) {
   const pdfjsLib = await import('pdfjs-dist');
   const pdfjsVersion = pdfjsLib.version;
   pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsVersion}/pdf.worker.min.mjs`;
@@ -342,18 +383,46 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
   const all = [];
   const streamed = [];
   const warnings = [];
-  const seenTitles = new Set();
-  const seenIngredients = [];
   let filteredCount = 0;
-  for (let c = 0; c < chunks.length; c++) {
-    if (isCancelled?.()) break;
+
+  // Fortsetzen: Stand des letzten Laufs übernehmen, sofern er zu dieser Abschnittsaufteilung passt
+  const streaming = typeof onChunkRecipes === 'function';
+  let state = { totalChunks: chunks.length, nextChunk: 0, failed: [], seenTitles: [], seenIngredients: [], savedCount: 0 };
+  let resumed = false;
+  if (streaming) {
+    const existing = getImportCheckpoint(file);
+    if (existing && resume && existing.totalChunks === chunks.length) {
+      state = { ...state, ...existing };
+      resumed = true;
+    } else if (existing) {
+      clearImportCheckpoint(file); // bewusst neu gestartet oder Aufteilung hat sich geändert
+    }
+  }
+  const seenTitles = new Set(state.seenTitles);
+  const seenIngredients = state.seenIngredients.map(a => new Set(a));
+  const order = [...state.failed];
+  for (let c = state.nextChunk; c < chunks.length; c++) order.push(c);
+  if (resumed) console.log(`[PDF] Fortsetzen: ${order.length} von ${chunks.length} Abschnitten offen`);
+
+  const persist = () => {
+    if (!streaming) return;
+    writeImportCheckpoint(file, {
+      ...state,
+      seenTitles: [...seenTitles],
+      seenIngredients: seenIngredients.map(set => [...set]),
+    });
+  };
+
+  let cancelled = false;
+  for (const c of order) {
+    if (isCancelled?.()) { cancelled = true; break; }
     const chunk = chunks[c];
     const label = pageRangeLabel(chunk);
     const text = chunk.map(p => `--- Seite ${p.num} ---\n${p.text}`).join('\n\n');
-    onProgress?.({ index: c + 1, total: chunks.length, label, found: streamed.length });
+    onProgress?.({ index: c + 1, total: chunks.length, label, found: state.savedCount, resumed });
     try {
       const part = await analyzeChunkWithRetry(text, label, onChunkRetry);
-      if (!onChunkRecipes) {
+      if (!streaming) {
         all.push(...part);
         continue;
       }
@@ -378,25 +447,38 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
         await onChunkRecipes(valid);
         streamed.push(...valid);
       }
+      // Abschnitt fertig: Checkpoint fortschreiben (erst NACH dem Speichern der Rezepte)
+      state.failed = state.failed.filter(i => i !== c);
+      state.nextChunk = Math.max(state.nextChunk, c + 1);
+      state.savedCount += valid.length;
+      persist();
     } catch (err) {
       console.error(`[PDF] Abschnitt ${label} fehlgeschlagen:`, err);
-      // Bei Abbruch-würdigen Fehlern (kein Key, kein Guthaben) nicht weitermachen
+      // Bei Abbruch-würdigen Fehlern (kein Key, kein Guthaben) nicht weitermachen; Checkpoint bleibt stehen
       if (err.status === 401 || err.isHtml) {
-        err.message = `${err.message}${err.detail ? ` [${err.detail}]` : ''} – abgebrochen bei ${label}, ${streamed.length} Rezepte bereits gespeichert`;
+        err.message = `${err.message}${err.detail ? ` [${err.detail}]` : ''} – abgebrochen bei ${label}, ${state.savedCount} Rezepte bereits gespeichert`;
         throw err;
       }
       warnings.push(label);
+      if (streaming) {
+        if (!state.failed.includes(c)) state.failed.push(c);
+        state.nextChunk = Math.max(state.nextChunk, c + 1);
+        persist();
+      }
       onChunkError?.(label, err);
     }
   }
-  if (streamed.length === 0 && all.length === 0 && warnings.length === chunks.length) {
+  if (streamed.length === 0 && all.length === 0 && order.length > 0 && warnings.length === order.length) {
     throw new Error(`Alle Abschnitte fehlgeschlagen (${warnings.join(', ')})`);
   }
 
-  if (onChunkRecipes) {
+  if (streaming) {
+    // Komplett durch und nichts offen: Checkpoint nicht mehr nötig. Sonst bleibt er für „Fortsetzen" stehen.
+    if (!cancelled && state.failed.length === 0 && state.nextChunk >= chunks.length) clearImportCheckpoint(file);
     streamed._filtered = filteredCount;
     streamed._warnings = warnings;
     streamed._streamed = true;
+    streamed._resumed = resumed;
     return streamed;
   }
   const deduped = dedupeRecipes(all);
