@@ -3,6 +3,7 @@ import { processURL, processPDF, processImage, processImages, processText, extra
 import { parseVoiceIntent, ApiError } from '../api.js';
 import { $, showToast, categoryChipClass } from '../utils/helpers.js';
 import { setImportRunning, getAuthToken, keepSessionAliveWhile } from '../utils/auth.js';
+import { summarizeApiLog, formatApiLog, getLastApiError, describeApiEntry } from '../api-log.js';
 import { ensureAuthenticated } from '../utils/auth-ui.js';
 import { renderRecipeForm, readRecipeForm, updateFormImage } from '../utils/recipe-form.js';
 import { t, getLanguage } from '../i18n.js';
@@ -326,6 +327,7 @@ async function renderImportForm(container) {
       <div class="batch__results hidden" id="batchResults">
         <h2>${t('import.batchResultsTitle')}</h2>
         <div class="batch__summary" id="batchSummary"></div>
+        <div class="batch__api-log" id="batchApiLog"></div>
         <div class="dup-section hidden" id="dupSection"></div>
         <div class="batch__log" id="batchLog"></div>
         <div class="batch__retry hidden" id="batchRetry">
@@ -1065,6 +1067,7 @@ async function renderImportForm(container) {
       currentFileName: '',
       results: { success: [], failed: [], skipped: [] },
       cancelled: false,
+      startedAt: Date.now(),
       status: 'running',
       importedIds: [],
       duplicates: [],
@@ -1195,8 +1198,12 @@ async function processBatchFiles(files, delay) {
           onChunkRecipes: async (recipes) => {
             for (const r of recipes) await saveBatchRecipe(r, file, filePath, i + 1, total);
           },
-          onChunkError: (label) => {
-            appendLiveLog('failed', `${filePath}: ${label} fehlgeschlagen`);
+          onChunkError: (label, err) => {
+            appendLiveLog('failed', `${filePath}: ${label} fehlgeschlagen – ${err.detail || err.message}`);
+          },
+          onChunkRetry: ({ label, err, attempt, pauseMs }) => {
+            const wait = pauseMs ? `, Pause ${Math.round(pauseMs / 1000)}s` : '';
+            appendLiveLog('ratelimit', `${label}: ${err.detail || err.message} – Versuch ${attempt}${wait}`);
           },
         });
       } else if (isImageFile(file)) {
@@ -1240,7 +1247,9 @@ async function processBatchFiles(files, delay) {
       }
     } catch (err) {
       const isRateLimit = err.isRateLimit === true || err.status === 429 || err.status === 529;
-      const reason = err.message?.replace(/<[^>]+>/g, '') || 'Unbekannter Fehler';
+      const apiDetail = err.detail || describeApiEntry(getLastApiError(batchJob.startedAt || 0));
+      const reasonBase = err.message?.replace(/<[^>]+>/g, '') || 'Unbekannter Fehler';
+      const reason = apiDetail && !reasonBase.includes(apiDetail) ? `${reasonBase} [${apiDetail}]` : reasonBase;
       console.error(`[Batch] ${i + 1}/${total} Fehler (HTTP ${err.status ?? '–'}):`, filePath, reason);
       batchJob.results.failed.push({ file: filePath, fileObj: file, reason });
       appendLiveLog('failed', `${i + 1}/${total}: ${filePath} – ${reason}`);
@@ -1259,6 +1268,37 @@ async function processBatchFiles(files, delay) {
       await new Promise(resolve => setTimeout(resolve, delay));
     }
   }
+}
+
+/** API-Protokoll-Zusammenfassung dieses Laufs (Aufrufe, Fehler nach Typ, Tokens, Rate-Limit-Stand). */
+function renderBatchApiLog(container) {
+  const el = $('#batchApiLog', container);
+  if (!el) return;
+  const since = batchJob?.startedAt || 0;
+  const sum = summarizeApiLog(since);
+  if (sum.calls === 0) { el.innerHTML = ''; return; }
+
+  const errList = Object.entries(sum.errors).map(([k, v]) => `${esc(k)} × ${v}`).join(', ');
+  const rl = sum.lastRateLimit;
+  const rlText = rl && Object.values(rl).some(v => v != null)
+    ? ` · ${t('import.apiLogRateLimit')}: ${rl.requestsRemaining ?? '?'} / ${rl.inputTokensRemaining ?? '?'} / ${rl.outputTokensRemaining ?? '?'}`
+    : '';
+  el.innerHTML = `
+    <details class="batch__api-details" ${sum.failed > 0 ? 'open' : ''}>
+      <summary>${t('import.apiLogTitle')}: ${t('import.apiLogCalls', sum.calls, sum.ok, sum.failed)}</summary>
+      <p>${t('import.apiLogTokens', sum.inTokens.toLocaleString('de-DE'), sum.outTokens.toLocaleString('de-DE'), Math.round(sum.avgMs / 1000))}${rlText}</p>
+      ${sum.failed > 0 ? `<p class="batch__api-errors">${t('import.apiLogErrors')}: ${errList}</p>` : ''}
+      ${sum.truncated > 0 ? `<p class="batch__api-errors">${t('import.apiLogTruncated', sum.truncated)}</p>` : ''}
+      <button class="btn btn--ghost btn--sm" id="btnCopyApiLog">${t('import.apiLogCopy')}</button>
+    </details>`;
+  $('#btnCopyApiLog', container).addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(formatApiLog(since));
+      showToast(t('import.apiLogCopied'), 'success');
+    } catch {
+      showToast(t('import.apiLogCopyFailed'), 'warning');
+    }
+  });
 }
 
 function showBatchResults(container, results, total) {
@@ -1287,6 +1327,8 @@ function showBatchResults(container, results, total) {
       </div>
     </div>
   `;
+
+  renderBatchApiLog(container);
 
   const logEl = $('#batchLog', container);
   let logHtml = '';

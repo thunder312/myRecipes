@@ -280,9 +280,10 @@ function formatLdJsonAsText(ld) {
  *                                                  der Aufrufer speichert sie sofort. Das Ergebnis enthält dann
  *                                                  nur noch die bereits übergebenen Rezepte (_streamed = true).
  *   onChunkError(label, err)                     – wenn ein Abschnitt endgültig fehlschlägt
+ *   onChunkRetry({ label, err, attempt, pauseMs }) – vor einer Wiederholung (inkl. Wartezeit)
  *   isCancelled()                                – wird zwischen den Abschnitten geprüft
  */
-export async function processPDF(file, { multiHint = false, onProgress, onChunkRecipes, onChunkError, isCancelled } = {}) {
+export async function processPDF(file, { multiHint = false, onProgress, onChunkRecipes, onChunkError, onChunkRetry, isCancelled } = {}) {
   const pdfjsLib = await import('pdfjs-dist');
   const pdfjsVersion = pdfjsLib.version;
   pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsVersion}/pdf.worker.min.mjs`;
@@ -351,7 +352,7 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
     const text = chunk.map(p => `--- Seite ${p.num} ---\n${p.text}`).join('\n\n');
     onProgress?.({ index: c + 1, total: chunks.length, label, found: streamed.length });
     try {
-      const part = await analyzeChunkWithRetry(text, label);
+      const part = await analyzeChunkWithRetry(text, label, onChunkRetry);
       if (!onChunkRecipes) {
         all.push(...part);
         continue;
@@ -381,7 +382,7 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
       console.error(`[PDF] Abschnitt ${label} fehlgeschlagen:`, err);
       // Bei Abbruch-würdigen Fehlern (kein Key, kein Guthaben) nicht weitermachen
       if (err.status === 401 || err.isHtml) {
-        err.message = `${err.message} – abgebrochen bei ${label}, ${streamed.length} Rezepte bereits gespeichert`;
+        err.message = `${err.message}${err.detail ? ` [${err.detail}]` : ''} – abgebrochen bei ${label}, ${streamed.length} Rezepte bereits gespeichert`;
         throw err;
       }
       warnings.push(label);
@@ -426,7 +427,7 @@ function pageRangeLabel(chunk) {
 }
 
 /** Analysiert einen Abschnitt; wiederholt bei Fehlern, wartet bei Rate-Limit bzw. überlasteter API. */
-async function analyzeChunkWithRetry(text, label) {
+async function analyzeChunkWithRetry(text, label, onRetry) {
   let lastErr;
   for (let attempt = 0; attempt <= PDF_CHUNK_RETRIES; attempt++) {
     try {
@@ -442,7 +443,8 @@ async function analyzeChunkWithRetry(text, label) {
         pause = err.retryAfterMs
           ?? (err.status === 529 ? OVERLOAD_PAUSE_MS * (attempt + 1) : RATE_LIMIT_PAUSE_MS);
       }
-      console.warn(`[PDF] ${label}: Versuch ${attempt + 1} fehlgeschlagen (${err.message}) – wiederhole${pause ? ` in ${Math.round(pause / 1000)}s` : ''}`);
+      console.warn(`[PDF] ${label}: Versuch ${attempt + 1} fehlgeschlagen (${err.detail || err.message}) – wiederhole${pause ? ` in ${Math.round(pause / 1000)}s` : ''}`);
+      onRetry?.({ label, err, attempt: attempt + 1, pauseMs: pause });
       if (pause) await new Promise(r => setTimeout(r, pause));
     }
   }

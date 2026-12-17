@@ -1,16 +1,60 @@
 import { getSetting } from './db.js';
 import { t, getLanguage } from './i18n.js';
+import { logApiCall, readDiagnosticHeaders, describeApiEntry } from './api-log.js';
 
 const API_URL = 'https://api.anthropic.com/v1/messages';
 const BILLING_URL = 'https://console.anthropic.com/settings/billing';
 const API_TIMEOUT_MS = 180_000; // 3 Minuten – hängende Requests erkennen
 const RECIPE_MAX_TOKENS = 12000;
 
-function fetchWithTimeout(url, options) {
+/**
+ * fetch mit Timeout. Jeder Aufruf (Erfolg, API-Fehler, Timeout, Netzwerkfehler) wird im
+ * API-Protokoll (api-log.js) als Metadaten festgehalten.
+ */
+async function fetchWithTimeout(url, options) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
-  return fetch(url, { ...options, signal: controller.signal })
-    .finally(() => clearTimeout(timer));
+  const started = Date.now();
+  // Modell steht am Anfang des JSON-Bodys; nicht den ganzen (evtl. sehr großen) Body parsen
+  const model = String(options?.body || '').slice(0, 200).match(/"model":"([^"]+)"/)?.[1] || null;
+  let response;
+  try {
+    response = await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    logApiCall({
+      model, ok: false, status: 0,
+      errorType: err.name === 'AbortError' ? 'timeout' : 'network',
+      message: err.name === 'AbortError' ? `Keine Antwort innerhalb von ${API_TIMEOUT_MS / 1000}s` : err.message,
+      durationMs: Date.now() - started,
+    });
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+  recordResponse(response.clone(), model, started); // bewusst nicht awaiten
+  return response;
+}
+
+async function recordResponse(res, model, started) {
+  const durationMs = Date.now() - started;
+  const diag = readDiagnosticHeaders(res);
+  let body = null;
+  try { body = await res.json(); } catch { /* kein JSON-Body */ }
+  logApiCall(res.ok
+    ? {
+        model, ok: true, status: res.status, durationMs,
+        inTokens: body?.usage?.input_tokens ?? null,
+        outTokens: body?.usage?.output_tokens ?? null,
+        stopReason: body?.stop_reason ?? null,
+        requestId: diag.requestId, rl: diag.rl,
+      }
+    : {
+        model, ok: false, status: res.status, durationMs,
+        errorType: body?.error?.type || null,
+        message: body?.error?.message || res.statusText,
+        requestId: diag.requestId || body?.request_id || null,
+        retryAfterSec: diag.retryAfterSec, rl: diag.rl,
+      });
 }
 
 async function getApiKey() {
@@ -24,35 +68,40 @@ function handleApiError(response, errBody) {
   const msg = errBody?.error?.message || response.statusText;
   console.error(`[API] HTTP ${status}:`, msg);
 
-  const retryAfterSec = parseInt(response.headers?.get?.('retry-after'), 10);
-  const withRetry = (err) => {
-    if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) err.retryAfterMs = retryAfterSec * 1000;
+  const diag = readDiagnosticHeaders(response);
+  const detail = describeApiEntry({
+    status, errorType: errBody?.error?.type, message: msg,
+    retryAfterSec: diag.retryAfterSec, requestId: diag.requestId || errBody?.request_id,
+  });
+  const fail = (err) => {
+    err.detail = detail;
+    if (diag.retryAfterSec > 0) err.retryAfterMs = diag.retryAfterSec * 1000;
     throw err;
   };
 
   if (status === 401) {
-    throw new ApiError(t('apiErrors.invalidKey'), status, false);
+    fail(new ApiError(t('apiErrors.invalidKey'), status, false));
   }
   if (status === 429) {
     if (errBody?.error?.type === 'rate_limit_error') {
-      withRetry(new ApiError(t('apiErrors.rateLimit'), status, true));
+      fail(new ApiError(t('apiErrors.rateLimit'), status, true));
     }
-    throw new ApiError(
+    fail(new ApiError(
       `${t('apiErrors.noCredit')} (HTTP ${status}). <a href="${BILLING_URL}" target="_blank" rel="noopener">${t('apiErrors.topUp')}</a>`,
       status, true
-    );
+    ));
   }
   // 529 = API vorübergehend überlastet (kein Guthaben-Problem) – später erneut versuchen
   if (status === 529 || errBody?.error?.type === 'overloaded_error') {
-    withRetry(new ApiError(t('apiErrors.overloaded'), status, true));
+    fail(new ApiError(t('apiErrors.overloaded'), status, true));
   }
   if (status === 400 && /credit|balance|billing/i.test(msg)) {
-    throw new ApiError(
+    fail(new ApiError(
       `${t('apiErrors.noCredit')} (HTTP ${status}). <a href="${BILLING_URL}" target="_blank" rel="noopener">${t('apiErrors.topUp')}</a>`,
-      status, true
-    );
+      status, false
+    ));
   }
-  throw new ApiError(t('apiErrors.apiError', status, msg), status, false);
+  fail(new ApiError(t('apiErrors.apiError', status, msg), status, false));
 }
 
 export class ApiError extends Error {
@@ -62,6 +111,7 @@ export class ApiError extends Error {
     this.isHtml = message.includes('<a ');
     this.isRateLimit = isRateLimit;
     this.retryAfterMs = null; // aus dem retry-after-Header, falls vorhanden
+    this.detail = '';         // Originalangaben der API (Status, Fehlertyp, Meldung, request-id)
   }
 }
 
