@@ -2,7 +2,7 @@ import { getSetting, addRecipe, getAllRecipes, updateRecipe, deleteRecipe, getAl
 import { processURL, processPDF, processImage, processImages, processText, extractSearchResults } from '../import.js';
 import { parseVoiceIntent, ApiError } from '../api.js';
 import { $, showToast, categoryChipClass } from '../utils/helpers.js';
-import { setImportRunning, getAuthToken } from '../utils/auth.js';
+import { setImportRunning, getAuthToken, keepSessionAliveWhile } from '../utils/auth.js';
 import { ensureAuthenticated } from '../utils/auth-ui.js';
 import { renderRecipeForm, readRecipeForm, updateFormImage } from '../utils/recipe-form.js';
 import { t, getLanguage } from '../i18n.js';
@@ -668,10 +668,22 @@ async function renderImportForm(container) {
 
   // --- Single recipe preview ---
 
+  // Sitzung offen halten, solange Vorschau/Prüfliste mit ungespeicherten Rezepten sichtbar ist
+  function keepSessionWhileReviewOpen() {
+    keepSessionAliveWhile(() => {
+      const open = id => {
+        const el = $(id, container);
+        return !!el && el.isConnected && !el.classList.contains('hidden');
+      };
+      return open('#importPreview') || open('#multiReview');
+    });
+  }
+
   function showPreview(data) {
     const preview = $('#importPreview', container);
     const form = $('#previewForm', container);
     preview.classList.remove('hidden');
+    keepSessionWhileReviewOpen();
     renderRecipeForm(form, data);
   }
 
@@ -794,6 +806,7 @@ async function renderImportForm(container) {
   function showMultiReview(recipes, filteredCount) {
     const reviewEl = $('#multiReview', container);
     reviewEl.classList.remove('hidden');
+    keepSessionWhileReviewOpen();
 
     const titleEl = $('#multiReviewTitle', container);
     titleEl.textContent = t('import.multiRecipesFound', recipes.length);

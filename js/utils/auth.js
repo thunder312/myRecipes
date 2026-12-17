@@ -85,3 +85,42 @@ export function touchActivity() {
     sessionStorage.setItem(ACTIVITY_KEY, String(Date.now()));
   }
 }
+
+// --- Keep-Alive für offene Prüflisten/Vorschauen ---
+// Eine Prüfliste kann länger als das Sitzungs-Timeout offen liegen, ohne dass die App den
+// Server anspricht. Dann würde die nächste Navigation abmelden und die ungespeicherten
+// Rezepte verwerfen. Solange `isActive()` true liefert, wird die Sitzung deshalb
+// regelmäßig verlängert (Server-Token und Client-Aktivität).
+const KEEPALIVE_INTERVAL_MS = 4 * 60 * 1000;
+let keepAliveTimer = null;
+let keepAliveActive = null;
+
+async function keepAliveTick() {
+  if (!keepAliveActive || !keepAliveActive()) {
+    stopKeepAlive();
+    return;
+  }
+  const token = getAuthToken();
+  if (!token) { stopKeepAlive(); return; }
+  try {
+    const res = await fetch('/api/auth/check', {
+      headers: { 'Authorization': `Bearer ${token}` },
+      cache: 'no-store',
+    });
+    const data = await res.json();
+    if (data.authenticated) touchActivity();
+  } catch { /* nächster Versuch beim nächsten Tick */ }
+}
+
+function stopKeepAlive() {
+  if (keepAliveTimer) clearInterval(keepAliveTimer);
+  keepAliveTimer = null;
+  keepAliveActive = null;
+}
+
+export function keepSessionAliveWhile(isActive) {
+  keepAliveActive = isActive;
+  if (keepAliveTimer) return;
+  keepAliveTimer = setInterval(keepAliveTick, KEEPALIVE_INTERVAL_MS);
+  keepAliveTick();
+}
