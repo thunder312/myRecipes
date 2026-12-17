@@ -3,7 +3,8 @@ import { t, getLanguage } from './i18n.js';
 
 const API_URL = 'https://api.anthropic.com/v1/messages';
 const BILLING_URL = 'https://console.anthropic.com/settings/billing';
-const API_TIMEOUT_MS = 120_000; // 2 Minuten – hängende Requests erkennen
+const API_TIMEOUT_MS = 180_000; // 3 Minuten – hängende Requests erkennen
+const RECIPE_MAX_TOKENS = 12000;
 
 function fetchWithTimeout(url, options) {
   const controller = new AbortController();
@@ -97,6 +98,8 @@ WICHTIG: Der Inhalt kann EIN oder MEHRERE Rezepte enthalten!
 - Wenn der Inhalt nur EIN Rezept enthält, antworte mit einem einzelnen JSON-Objekt (kein Array).
 - Wenn du den Inhalt NICHT lesen kannst oder KEIN Rezept erkennst, antworte mit einem leeren Array: []
 - Erfinde NIEMALS Platzhalter-Rezepte. Lieber ein leeres Array als ein Rezept mit erfundenem Titel.
+- Gib NUR Rezepte aus, zu denen sowohl Zutaten als auch Zubereitungsschritte im Inhalt stehen. Inhaltsverzeichnisse, Deckblätter, Vorworte, Kapitel-/Kategorie-Trennseiten (z.B. nur eine Überschrift wie „Suppen") und Rezept-Auflistungen ohne Zubereitung sind KEINE Rezepte. Ein Rezept, von dem nur ein Ausschnitt (z.B. nur Einleitung oder nur der Rest der Zubereitung) vorliegt, gibst du NICHT aus.
+- Der Text kann Seitenmarker der Form „--- Seite N ---" enthalten; diese gehören nicht zum Rezept.
 
 Jedes Rezept-Objekt hat folgende Felder:
 
@@ -109,7 +112,7 @@ Jedes Rezept-Objekt hat folgende Felder:
   "restTime": Ruhezeit in Minuten als Zahl (Marinierzeit, Kühlzeit, Gehzeit bei Teig, Ziehzeit, Wartezeit über Nacht etc.). null wenn nicht explizit angegeben,
   "prepTime": Gesamtzeit in Minuten als Zahl (Summe aus workTime + cookTime + restTime – addiere ALLE genannten Zeitangaben). null nur wenn wirklich keine Zeitangabe vorhanden,
   "mainIngredient": "Hauptzutat z.B. Rind, Huhn, Schwein, Fisch, Gemüse, Pasta, etc.",
-  "sides": ["Passende Beilagen als Array, z.B. Reis, Kartoffeln, Knödel, Salat, Brot"],
+  "sides": ["Beilagen als Array, z.B. Reis, Kartoffeln, Knödel, Salat, Brot. Bei Rezepten aus Büchern/Dokumenten NUR Beilagen, die im Text genannt oder empfohlen werden – sonst leeres Array"],
   "tags": ["Relevante Tags als Array, z.B. vegetarisch, vegan, Fisch, schnell, glutenfrei, laktosefrei, festlich, Comfort Food, low-carb"],
   "ingredients": ["Alle Zutaten als Array"],
   "description": "Kurze Beschreibung des Gerichts in 1-2 Sätzen",
@@ -143,6 +146,8 @@ IMPORTANT: The content may contain ONE or MULTIPLE recipes!
 - If the content contains only ONE recipe, respond with a single JSON object (no array).
 - If you CANNOT read the content or recognise NO recipe, respond with an empty array: []
 - NEVER invent placeholder recipes. An empty array is better than a recipe with a made-up title.
+- ONLY output recipes for which the content contains BOTH ingredients and preparation steps. Tables of contents, cover pages, forewords, chapter/category divider pages (e.g. just a heading like "Soups") and recipe listings without preparation are NOT recipes. Do NOT output a recipe of which only a fragment is present (e.g. only the introduction or only the tail of the method).
+- The text may contain page markers like "--- Seite N ---"; they are not part of any recipe.
 
 Each recipe object has the following fields:
 
@@ -155,7 +160,7 @@ Each recipe object has the following fields:
   "restTime": Resting time in minutes as a number (marinating, chilling, proving dough, steeping, overnight waiting etc.). null if not explicitly stated,
   "prepTime": Total time in minutes as a number (sum of workTime + cookTime + restTime – add ALL mentioned times). null only if truly no time is given,
   "mainIngredient": "Main ingredient e.g. beef, chicken, pork, fish, vegetables, pasta, etc.",
-  "sides": ["Suitable side dishes as array, e.g. rice, potatoes, salad, bread"],
+  "sides": ["Side dishes as array, e.g. rice, potatoes, salad, bread. For recipes from books/documents ONLY sides mentioned or recommended in the text – otherwise an empty array"],
   "tags": ["Relevant tags as array, e.g. vegetarian, vegan, fish, quick, gluten-free, lactose-free, festive, comfort food, low-carb"],
   "ingredients": ["All ingredients as array"],
   "description": "Short description of the dish in 1-2 sentences",
@@ -196,7 +201,7 @@ export async function analyzeRecipeText(text, { multiHint = false } = {}) {
       },
       body: JSON.stringify({
         model: 'claude-sonnet-5-5',
-        max_tokens: 8192,
+        max_tokens: RECIPE_MAX_TOKENS,
         messages: [{
           role: 'user',
           content: `${buildRecipeAnalysisPrompt({ multiHint })}\n\nHier ist der Text:\n\n${text}`
@@ -215,6 +220,7 @@ export async function analyzeRecipeText(text, { multiHint = false } = {}) {
   }
 
   const data = await response.json();
+  assertNotTruncated(data);
   const content = extractText(data) || '';
   return parseRecipeResponse(content);
 }
@@ -268,7 +274,7 @@ Analyse the recipes in the images. Important notes:
       },
       body: JSON.stringify({
         model: 'claude-sonnet-5-5',
-        max_tokens: 8192,
+        max_tokens: RECIPE_MAX_TOKENS,
         messages: [{ role: 'user', content: contentParts }]
       })
     });
@@ -284,6 +290,7 @@ Analyse the recipes in the images. Important notes:
   }
 
   const data = await response.json();
+  assertNotTruncated(data);
   const content = extractText(data) || '';
   return parseRecipeResponse(content);
 }
@@ -291,6 +298,17 @@ Analyse the recipes in the images. Important notes:
 // Legacy single-image wrapper
 export async function analyzeRecipeImage(base64Data, mediaType, { multiHint = false } = {}) {
   return analyzeRecipeImages([{ base64: base64Data, mediaType }], { multiHint });
+}
+
+/**
+ * Wirft einen Fehler, wenn die Antwort wegen max_tokens abgeschnitten wurde
+ * (sonst käme nur ein unleserliches JSON zurück).
+ */
+function assertNotTruncated(data) {
+  if (data?.stop_reason === 'max_tokens') {
+    console.error('[API] Antwort wegen max_tokens abgeschnitten');
+    throw new ApiError(t('apiErrors.truncated'), 0, false);
+  }
 }
 
 /**

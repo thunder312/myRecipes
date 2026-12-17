@@ -1140,6 +1140,12 @@ async function processBatchFiles(files, delay) {
         continue;
       }
 
+      // Einzelne PDF-Abschnitte können fehlgeschlagen sein – sichtbar machen, Rest trotzdem importieren
+      for (const w of analysisResults._warnings || []) {
+        batchJob.results.skipped.push({ file: `${filePath} (${w})`, reason: 'Abschnitt fehlgeschlagen' });
+        appendLiveLog('skipped', `${i + 1}/${total}: ${filePath} – ${w} fehlgeschlagen`);
+      }
+
       if (analysisResults.length === 0) {
         const filtered = analysisResults._filtered || 0;
         const skipReason = filtered > 0 ? `${filtered} ungültige Einträge gefiltert` : 'Kein Rezept erkannt';

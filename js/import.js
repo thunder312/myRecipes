@@ -5,6 +5,14 @@ const MAX_IMAGE_BYTES = 4.5 * 1024 * 1024; // stay well under API's 5 MB limit
 const MAX_PDF_IMAGE_PAGES = 20;
 const MAX_DISPLAY_PX = 1200; // max width/height for stored recipe image
 
+// Text-PDFs mit vielen Seiten (Kochbücher) werden abschnittsweise analysiert,
+// damit die KI-Antwort nicht an max_tokens scheitert.
+const PDF_CHUNK_PAGES = 4;       // Seiten pro API-Aufruf
+const PDF_CHUNK_OVERLAP = 1;     // Überlappung, damit Rezepte über Seitengrenzen vollständig in einem Abschnitt liegen
+const PDF_MIN_PAGE_WORDS = 30;   // Seiten mit weniger Wörtern (Deckblatt, Kategorie-Trenner) werden übersprungen
+const PDF_CHUNK_RETRIES = 2;     // Wiederholungen je Abschnitt bei Fehlern
+const RATE_LIMIT_PAUSE_MS = 60_000;
+
 const SEARCH_RESULT_SKIP_PATHS = /\/(suche|search|kategorie|category|categories|tag|tags|login|register|account|profil|profile|user|newsletter|shop|forum|video|videos|autor|author)\b/i;
 
 /**
@@ -270,12 +278,13 @@ export async function processPDF(file, { multiHint = false } = {}) {
   const arrayBuffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
 
-  let fullText = '';
+  const pageTexts = [];
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
     const content = await page.getTextContent();
-    fullText += extractTextWithLineBreaks(content.items) + '\n';
+    pageTexts.push(extractTextWithLineBreaks(content.items));
   }
+  const fullText = pageTexts.join('\n') + '\n';
 
   // Use word count to detect image-based PDFs. Modern scan apps (Adobe Scan,
   // Microsoft Lens etc.) often add a garbled OCR layer that exceeds the old
@@ -302,8 +311,111 @@ export async function processPDF(file, { multiHint = false } = {}) {
     return applyFilter(tagged);
   }
 
-  const results = await analyzeRecipeText(fullText, { multiHint });
-  return applyFilter(tagResults(results, 'pdf', file.name));
+  // Kurze PDFs (bis zu einem Abschnitt): wie bisher in einem Aufruf
+  if (pdf.numPages <= PDF_CHUNK_PAGES) {
+    const results = await analyzeRecipeText(fullText, { multiHint });
+    return applyFilter(tagResults(results, 'pdf', file.name));
+  }
+
+  // Lange PDFs: Seiten ohne nennenswerten Text überspringen, Rest in Abschnitten analysieren
+  const pages = pageTexts
+    .map((text, idx) => ({ num: idx + 1, text, words: countWords(text) }))
+    .filter(p => p.words >= PDF_MIN_PAGE_WORDS);
+  const skippedPages = pdf.numPages - pages.length;
+  if (skippedPages > 0) console.log(`[PDF] ${skippedPages} Seite(n) ohne Rezepttext übersprungen`);
+  if (pages.length === 0) return applyFilter([]);
+
+  const chunks = buildPageChunks(pages);
+  const all = [];
+  const warnings = [];
+  for (let c = 0; c < chunks.length; c++) {
+    const chunk = chunks[c];
+    const label = pageRangeLabel(chunk);
+    const text = chunk.map(p => `--- Seite ${p.num} ---\n${p.text}`).join('\n\n');
+    try {
+      const part = await analyzeChunkWithRetry(text, label);
+      all.push(...part);
+    } catch (err) {
+      console.error(`[PDF] Abschnitt ${label} fehlgeschlagen:`, err);
+      // Bei Abbruch-würdigen Fehlern (kein Key, kein Guthaben) nicht weitermachen
+      if (err.status === 401 || err.isHtml) throw err;
+      warnings.push(label);
+    }
+  }
+  if (all.length === 0 && warnings.length === chunks.length) {
+    throw new Error(`Alle Abschnitte fehlgeschlagen (${warnings.join(', ')})`);
+  }
+
+  const deduped = dedupeRecipes(all);
+  const filtered = applyFilter(tagResults(deduped, 'pdf', file.name));
+  filtered._warnings = warnings;
+  return filtered;
+}
+
+function countWords(text) {
+  return (text || '').trim().split(/\s+/).filter(w => w.length > 1).length;
+}
+
+/** Teilt die Seiten in überlappende Abschnitte (Größe PDF_CHUNK_PAGES, Überlappung PDF_CHUNK_OVERLAP). */
+function buildPageChunks(pages) {
+  const step = Math.max(1, PDF_CHUNK_PAGES - PDF_CHUNK_OVERLAP);
+  const chunks = [];
+  for (let i = 0; i < pages.length; i += step) {
+    chunks.push(pages.slice(i, i + PDF_CHUNK_PAGES));
+    if (i + PDF_CHUNK_PAGES >= pages.length) break;
+  }
+  return chunks;
+}
+
+function pageRangeLabel(chunk) {
+  const first = chunk[0].num;
+  const last = chunk[chunk.length - 1].num;
+  return first === last ? `Seite ${first}` : `Seiten ${first}–${last}`;
+}
+
+/** Analysiert einen Abschnitt; wiederholt bei Fehlern, wartet bei Rate-Limit. */
+async function analyzeChunkWithRetry(text, label) {
+  let lastErr;
+  for (let attempt = 0; attempt <= PDF_CHUNK_RETRIES; attempt++) {
+    try {
+      return await analyzeRecipeText(text, { multiHint: true });
+    } catch (err) {
+      lastErr = err;
+      if (err.status === 401) throw err;
+      if (attempt === PDF_CHUNK_RETRIES) break;
+      const rateLimited = err.isRateLimit === true || err.status === 429 || err.status === 529;
+      console.warn(`[PDF] ${label}: Versuch ${attempt + 1} fehlgeschlagen (${err.message}) – wiederhole`);
+      if (rateLimited) await new Promise(r => setTimeout(r, RATE_LIMIT_PAUSE_MS));
+    }
+  }
+  throw lastErr;
+}
+
+function normalizeTitle(title) {
+  return (title || '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '');
+}
+
+function recipeCompleteness(r) {
+  return (r.recipeText?.length || 0) + (r.ingredients?.length || 0) * 40;
+}
+
+/** Entfernt durch die Abschnitts-Überlappung doppelt erkannte Rezepte (behält die vollständigere Variante). */
+function dedupeRecipes(recipes) {
+  const byTitle = new Map();
+  const order = [];
+  for (const r of recipes) {
+    const key = normalizeTitle(r.title);
+    if (!key) { order.push(r); continue; }
+    const existing = byTitle.get(key);
+    if (!existing) {
+      byTitle.set(key, r);
+      order.push(r);
+    } else if (recipeCompleteness(r) > recipeCompleteness(existing)) {
+      order[order.indexOf(existing)] = r;
+      byTitle.set(key, r);
+    }
+  }
+  return order;
 }
 
 export async function processImage(file, { multiHint = false } = {}) {
