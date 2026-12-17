@@ -270,7 +270,17 @@ function formatLdJsonAsText(ld) {
   return lines.join('\n');
 }
 
-export async function processPDF(file, { multiHint = false } = {}) {
+/**
+ * Analysiert eine PDF-Datei.
+ * Optionale Callbacks für lange Text-PDFs (abschnittsweise Analyse):
+ *   onProgress({ index, total, label, found })  – vor jedem Abschnitt
+ *   onChunkRecipes(recipes)                      – nach jedem Abschnitt mit den neuen (gefilterten) Rezepten;
+ *                                                  der Aufrufer speichert sie sofort. Das Ergebnis enthält dann
+ *                                                  nur noch die bereits übergebenen Rezepte (_streamed = true).
+ *   onChunkError(label, err)                     – wenn ein Abschnitt endgültig fehlschlägt
+ *   isCancelled()                                – wird zwischen den Abschnitten geprüft
+ */
+export async function processPDF(file, { multiHint = false, onProgress, onChunkRecipes, onChunkError, isCancelled } = {}) {
   const pdfjsLib = await import('pdfjs-dist');
   const pdfjsVersion = pdfjsLib.version;
   pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsVersion}/pdf.worker.min.mjs`;
@@ -327,25 +337,54 @@ export async function processPDF(file, { multiHint = false } = {}) {
 
   const chunks = buildPageChunks(pages);
   const all = [];
+  const streamed = [];
   const warnings = [];
+  const seenTitles = new Set();
+  let filteredCount = 0;
   for (let c = 0; c < chunks.length; c++) {
+    if (isCancelled?.()) break;
     const chunk = chunks[c];
     const label = pageRangeLabel(chunk);
     const text = chunk.map(p => `--- Seite ${p.num} ---\n${p.text}`).join('\n\n');
+    onProgress?.({ index: c + 1, total: chunks.length, label, found: streamed.length });
     try {
       const part = await analyzeChunkWithRetry(text, label);
-      all.push(...part);
+      if (!onChunkRecipes) {
+        all.push(...part);
+        continue;
+      }
+      // Sofort speichern: durch die Überlappung doppelt erkannte Rezepte (gleicher Titel) auslassen
+      const fresh = [];
+      for (const r of part) {
+        const key = normalizeTitle(r.title);
+        if (key && seenTitles.has(key)) continue;
+        if (key) seenTitles.add(key);
+        fresh.push(r);
+      }
+      const valid = applyFilter(tagResults(fresh, 'pdf', file.name));
+      filteredCount += valid._filtered || 0;
+      if (valid.length > 0) {
+        await onChunkRecipes(valid);
+        streamed.push(...valid);
+      }
     } catch (err) {
       console.error(`[PDF] Abschnitt ${label} fehlgeschlagen:`, err);
       // Bei Abbruch-würdigen Fehlern (kein Key, kein Guthaben) nicht weitermachen
       if (err.status === 401 || err.isHtml) throw err;
       warnings.push(label);
+      onChunkError?.(label, err);
     }
   }
-  if (all.length === 0 && warnings.length === chunks.length) {
+  if (streamed.length === 0 && all.length === 0 && warnings.length === chunks.length) {
     throw new Error(`Alle Abschnitte fehlgeschlagen (${warnings.join(', ')})`);
   }
 
+  if (onChunkRecipes) {
+    streamed._filtered = filteredCount;
+    streamed._warnings = warnings;
+    streamed._streamed = true;
+    return streamed;
+  }
   const deduped = dedupeRecipes(all);
   const filtered = applyFilter(tagResults(deduped, 'pdf', file.name));
   filtered._warnings = warnings;

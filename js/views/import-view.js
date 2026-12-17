@@ -1095,6 +1095,44 @@ async function renderImportForm(container) {
   }
 }
 
+async function saveBatchRecipe(analysisResult, file, filePath, index, total) {
+  const recipe = {
+    title: analysisResult.title || file.name,
+    category: analysisResult.category || '',
+    origin: analysisResult.origin || '',
+    prepTime: analysisResult.prepTime || null,
+    mainIngredient: analysisResult.mainIngredient || '',
+    sides: analysisResult.sides || [],
+    tags: analysisResult.tags || [],
+    ingredients: analysisResult.ingredients || [],
+    description: analysisResult.description || '',
+    recipeText: analysisResult.recipeText || '',
+    servings: analysisResult.servings || null,
+    difficulty: analysisResult.difficulty || '',
+    sourceType: analysisResult.sourceType || 'file',
+    sourceRef: analysisResult.sourceRef || filePath,
+    sourceNote: batchJob.sourceNote || '',
+    notes: analysisResult.importNotes
+      ? [{ date: new Date().toISOString(), text: analysisResult.importNotes }]
+      : [],
+    cookedDates: [],
+    cookedCount: 0
+  };
+  recipe.thumbnailBlob = null;
+  recipe.imageBlob = analysisResult._imageBlob || null;
+  recipe.imageMimeType = analysisResult._imageMimeType || null;
+  const newId = await addRecipe(recipe, batchJob.extraCookbookIds || []);
+  if (Array.isArray(analysisResult._allImages) && analysisResult._allImages.length > 1) {
+    for (let j = 1; j < analysisResult._allImages.length; j++) {
+      const img = analysisResult._allImages[j];
+      await addRecipeImageEntry(newId, img.blob, img.mimeType, 'user', false).catch(() => {});
+    }
+  }
+  batchJob.results.success.push({ file: filePath, title: recipe.title, id: newId });
+  batchJob.importedIds.push(newId);
+  appendLiveLog('success', `${index}/${total}: ${recipe.title} (${filePath})`);
+}
+
 async function processBatchFiles(files, delay) {
   const total = files.length;
   batchJob.total = total;
@@ -1122,7 +1160,20 @@ async function processBatchFiles(files, delay) {
       let analysisResults;
 
       if (isPdfFile(file)) {
-        analysisResults = await processPDF(file);
+        analysisResults = await processPDF(file, {
+          isCancelled: () => batchJob.cancelled,
+          onProgress: ({ index, total: chunkTotal, label, found }) => {
+            batchJob.currentFileName = `${filePath} – ${label} (${index}/${chunkTotal}), ${found} Rezepte`;
+            updateBatchProgressDOM();
+            appendLiveLog('pending', `${filePath}: ${label} (${index}/${chunkTotal})`);
+          },
+          onChunkRecipes: async (recipes) => {
+            for (const r of recipes) await saveBatchRecipe(r, file, filePath, i + 1, total);
+          },
+          onChunkError: (label) => {
+            appendLiveLog('failed', `${filePath}: ${label} fehlgeschlagen`);
+          },
+        });
       } else if (isImageFile(file)) {
         analysisResults = await processImage(file);
       } else if (isTextFile(file)) {
@@ -1156,42 +1207,11 @@ async function processBatchFiles(files, delay) {
         continue;
       }
 
-      for (const analysisResult of analysisResults) {
-        const recipe = {
-          title: analysisResult.title || file.name,
-          category: analysisResult.category || '',
-          origin: analysisResult.origin || '',
-          prepTime: analysisResult.prepTime || null,
-          mainIngredient: analysisResult.mainIngredient || '',
-          sides: analysisResult.sides || [],
-          tags: analysisResult.tags || [],
-          ingredients: analysisResult.ingredients || [],
-          description: analysisResult.description || '',
-          recipeText: analysisResult.recipeText || '',
-          servings: analysisResult.servings || null,
-          difficulty: analysisResult.difficulty || '',
-          sourceType: analysisResult.sourceType || 'file',
-          sourceRef: analysisResult.sourceRef || filePath,
-          sourceNote: batchJob.sourceNote || '',
-          notes: analysisResult.importNotes
-            ? [{ date: new Date().toISOString(), text: analysisResult.importNotes }]
-            : [],
-          cookedDates: [],
-          cookedCount: 0
-        };
-        recipe.thumbnailBlob = null;
-        recipe.imageBlob = analysisResult._imageBlob || null;
-        recipe.imageMimeType = analysisResult._imageMimeType || null;
-        const newId = await addRecipe(recipe, batchJob.extraCookbookIds || []);
-        if (Array.isArray(analysisResult._allImages) && analysisResult._allImages.length > 1) {
-          for (let j = 1; j < analysisResult._allImages.length; j++) {
-            const img = analysisResult._allImages[j];
-            await addRecipeImageEntry(newId, img.blob, img.mimeType, 'user', false).catch(() => {});
-          }
+      // Bei abschnittsweise analysierten PDFs sind die Rezepte schon gespeichert
+      if (!analysisResults._streamed) {
+        for (const analysisResult of analysisResults) {
+          await saveBatchRecipe(analysisResult, file, filePath, i + 1, total);
         }
-        batchJob.results.success.push({ file: filePath, title: recipe.title, id: newId });
-        batchJob.importedIds.push(newId);
-        appendLiveLog('success', `${i + 1}/${total}: ${recipe.title} (${filePath})`);
       }
     } catch (err) {
       const isRateLimit = err.isRateLimit === true || err.status === 429 || err.status === 529;
