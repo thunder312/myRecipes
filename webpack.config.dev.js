@@ -2,6 +2,10 @@ const { merge } = require('webpack-merge');
 const common = require('./webpack.common.js');
 const HtmlWebpackPlugin = require('html-webpack-plugin');
 
+// NO_RELOAD=1 npm run dev  -> kein Live-Reload/HMR: für lange Importe, die ein Neuladen der
+// Seite nicht überleben würden. Codeänderungen dann mit F5 laden.
+const noReload = process.env.NO_RELOAD === '1';
+
 module.exports = merge(common, {
   mode: 'development',
   devtool: 'inline-source-map',
@@ -12,8 +16,8 @@ module.exports = merge(common, {
   ],
   devServer: {
     host: '0.0.0.0',
-    liveReload: true,
-    hot: true,
+    liveReload: !noReload,
+    hot: !noReload,
     open: true,
     // Statische Dateien aus dem Projektordner ausliefern, aber NICHT auf Änderungen von
     // Datenbank, Backups, Bildern usw. mit Live-Reload reagieren: Jedes gespeicherte Rezept
@@ -29,6 +33,13 @@ module.exports = merge(common, {
           '**/API-Keys/**',
           '**/Bilder/**',
           '**/_to_delete/**',
+          '**/.idea/**',
+          '**/.claude/**',
+          '**/*.db',
+          '**/*.db-wal',
+          '**/*.db-shm',
+          '**/*.md',
+          '**/package-lock.json',
           '**/doc/**',
           '**/dist/**',
         ],
