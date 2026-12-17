@@ -392,7 +392,7 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
 
   // Fortsetzen: Stand des letzten Laufs übernehmen, sofern er zu dieser Abschnittsaufteilung passt
   const streaming = typeof onChunkRecipes === 'function';
-  let state = { totalChunks: chunks.length, nextChunk: 0, failed: [], seenTitles: [], seenIngredients: [], savedCount: 0 };
+  let state = { totalChunks: chunks.length, nextChunk: 0, failed: [], seenTitles: [], seenIngredients: [], seenPages: [], savedCount: 0 };
   let resumed = false;
   if (streaming) {
     const existing = getImportCheckpoint(file);
@@ -405,6 +405,8 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
   }
   const seenTitles = new Set(state.seenTitles);
   const seenIngredients = state.seenIngredients.map(a => new Set(a));
+  // Startseite je gemerktem Rezept (parallel zu seenIngredients); fehlt sie (alter Checkpoint) → null = kein Inhalts-Vergleich
+  const seenPages = state.seenIngredients.map((_, i) => pageNumber(state.seenPages?.[i]));
   const order = [...state.failed];
   for (let c = state.nextChunk; c < chunks.length; c++) order.push(c);
   if (resumed) console.log(`[PDF] Fortsetzen: ${order.length} von ${chunks.length} Abschnitten offen`);
@@ -415,6 +417,7 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
       ...state,
       seenTitles: [...seenTitles],
       seenIngredients: seenIngredients.map(set => [...set]),
+      seenPages,
     });
   };
 
@@ -442,13 +445,14 @@ export async function processPDF(file, { multiHint = false, onProgress, onChunkR
         if (key && seenTitles.has(key)) continue;
         // Gleiche Zutaten unter anderem Titel: dasselbe Rezept (z.B. abgeschnittene Überlappungsseite)
         const keys = ingredientKeys(r);
-        if (seenIngredients.some(k => isContentDuplicate(k, keys))) {
+        const startPage = pageNumber(r.startPage);
+        if (seenIngredients.some((k, i) => isContentDuplicate(k, keys, seenPages[i], startPage))) {
           console.log(`[PDF] ${label}: „${r.title}" ist inhaltlich ein Duplikat – ausgelassen`);
           skippedDuplicates.push(r.title);
           continue;
         }
         if (key) seenTitles.add(key);
-        if (keys.size > 0) seenIngredients.push(keys);
+        if (keys.size > 0) { seenIngredients.push(keys); seenPages.push(startPage); }
         fresh.push(r);
       }
       const valid = applyFilter(tagResults(fresh, 'pdf', file.name));
@@ -653,9 +657,20 @@ function ingredientKeys(r) {
 }
 
 /** Anteil gemeinsamer Zutaten (Jaccard) zweier Rezepte. */
-/** Gleiches Rezept unter anderem Titel? Nur bei ausreichend langen Zutatenlisten und sehr hoher Übereinstimmung. */
-function isContentDuplicate(a, b) {
-  return a.size >= DUPLICATE_MIN_INGREDIENTS && b.size >= DUPLICATE_MIN_INGREDIENTS
+function pageNumber(v) {
+  if (Number.isInteger(v)) return v;
+  return typeof v === 'string' && /^\d+$/.test(v.trim()) ? Number(v) : null;
+}
+
+/**
+ * Gleiches Rezept unter anderem Titel? Nur wenn die Zutaten fast identisch sind UND die Startseiten
+ * höchstens eine Seite auseinanderliegen (Überlappungs-Fragment desselben Rezepts). Verschiedene Gerichte
+ * mit fast gleichen Zutaten (Linseneintopf / Erbsensuppe) liegen auf verschiedenen Seiten und zählen nicht.
+ */
+function isContentDuplicate(a, b, pageA, pageB) {
+  if (pageA === null || pageB === null || pageA === undefined || pageB === undefined) return false;
+  return Math.abs(pageA - pageB) <= 1
+    && a.size >= DUPLICATE_MIN_INGREDIENTS && b.size >= DUPLICATE_MIN_INGREDIENTS
     && ingredientSimilarity(a, b) >= DUPLICATE_INGREDIENT_SIMILARITY;
 }
 
@@ -685,7 +700,7 @@ function dedupeRecipes(recipes) {
     if (!existing) {
       // gleiche Zutaten unter anderem Titel gelten ebenfalls als dasselbe Rezept
       const keys = ingredientKeys(r);
-      existing = order.find(o => isContentDuplicate(ingredientKeys(o), keys));
+      existing = order.find(o => isContentDuplicate(ingredientKeys(o), keys, pageNumber(o.startPage), pageNumber(r.startPage)));
       if (existing) {
         if (recipeCompleteness(r) > recipeCompleteness(existing)) order[order.indexOf(existing)] = r;
         continue;
