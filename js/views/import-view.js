@@ -221,6 +221,11 @@ async function renderImportForm(container) {
       <div class="import__panel hidden" id="panel-batch">
         <p class="batch__desc">${t('import.batchDesc')}</p>
         <div class="form-group">
+          <label for="batchFiles">${t('import.filesLabel')}</label>
+          <input type="file" id="batchFiles" class="input" multiple
+                 accept="${SUPPORTED_EXTENSIONS.join(',')}" />
+        </div>
+        <div class="form-group">
           <label for="batchFolder">${t('import.folderLabel')}</label>
           <input type="file" id="batchFolder" class="input" webkitdirectory directory multiple />
         </div>
@@ -993,7 +998,13 @@ async function renderImportForm(container) {
 
   // --- Batch import ---
 
-  $('#batchFolder', container).addEventListener('change', () => {
+  // Auswahl kommt entweder aus „Dateien" oder aus „Ordner" – die zuletzt benutzte gilt
+  let batchSelection = [];
+
+  function onBatchSelectionChange(activeId, otherId) {
+    const other = $(otherId, container);
+    if (other) other.value = '';
+    batchSelection = Array.from($(activeId, container).files || []);
     const files = getFilteredBatchFiles();
     const info = $('#batchFileInfo', container);
     info.classList.remove('hidden');
@@ -1002,12 +1013,13 @@ async function renderImportForm(container) {
     } else {
       $('#batchFileCount', container).textContent = t('import.noFilesInFolder');
     }
-  });
+  }
+
+  $('#batchFolder', container).addEventListener('change', () => onBatchSelectionChange('#batchFolder', '#batchFiles'));
+  $('#batchFiles', container).addEventListener('change', () => onBatchSelectionChange('#batchFiles', '#batchFolder'));
 
   function getFilteredBatchFiles() {
-    const input = $('#batchFolder', container);
-    if (!input.files) return [];
-    return Array.from(input.files).filter(f => {
+    return batchSelection.filter(f => {
       const ext = getFileExtension(f.name);
       return SUPPORTED_EXTENSIONS.includes(ext) && f.size > 0;
     });
